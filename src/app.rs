@@ -258,6 +258,7 @@ pub struct LumenApp {
     borderless_hover_side: Option<BorderlessSide>,
     sticker_pending_bounds: Option<Bounds<Pixels>>,
     sticker_resize_scheduled: bool,
+    borderless_auto_suppressed: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_failed: HashSet<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
@@ -341,6 +342,7 @@ impl LumenApp {
             borderless_hover_side: None,
             sticker_pending_bounds: None,
             sticker_resize_scheduled: false,
+            borderless_auto_suppressed: false,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_queue: VecDeque::new(),
@@ -361,6 +363,10 @@ impl LumenApp {
             this.sync_animation(cx);
         })
         .detach();
+        let starts_borderless = app.settings.borderless_mode && initial.is_some();
+        if starts_borderless {
+            app.set_borderless(true, window, cx);
+        }
         if let Some(path) = initial {
             app.open_path(path, cx);
         }
@@ -550,7 +556,7 @@ impl LumenApp {
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.close_settings(cx);
+            self.close_settings(window, cx);
         } else {
             self.open_settings(window, cx);
         }
@@ -564,15 +570,15 @@ impl LumenApp {
         } else if self.settings_open {
             if self.font_list_open {
                 self.font_list_open = false;
+                cx.notify();
             } else {
-                self.settings_open = false;
+                self.close_settings(window, cx);
             }
-            cx.notify();
         } else if self.borderless_pending {
             self.borderless_pending = false;
             cx.notify();
         } else if self.borderless {
-            self.set_borderless(false, window, cx);
+            self.exit_borderless_by_user(window, cx);
         }
     }
 
@@ -592,6 +598,7 @@ impl LumenApp {
         if borderless {
             self.preview = None;
             self.borderless_pinned = true;
+            self.borderless_auto_suppressed = false;
             let (return_bounds, maximized) = match window.window_bounds() {
                 WindowBounds::Maximized(bounds) => (bounds, true),
                 WindowBounds::Windowed(bounds) => (bounds, false),
@@ -913,7 +920,7 @@ impl LumenApp {
             self.borderless_pending = false;
             cx.notify();
         } else if self.borderless {
-            self.set_borderless(false, window, cx);
+            self.exit_borderless_by_user(window, cx);
         } else if window.is_fullscreen() {
             window.toggle_fullscreen();
             self.borderless_pending = true;
@@ -921,6 +928,11 @@ impl LumenApp {
         } else {
             self.set_borderless(true, window, cx);
         }
+    }
+
+    fn exit_borderless_by_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.borderless_auto_suppressed = true;
+        self.set_borderless(false, window, cx);
     }
 
     fn enter_borderless_when_windowed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1023,10 +1035,17 @@ impl LumenApp {
         self.font_names = ordered;
     }
 
-    fn close_settings(&mut self, cx: &mut Context<Self>) {
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.sync_animation(cx);
         cx.notify();
+        if self.settings.borderless_mode
+            && !self.borderless
+            && !self.borderless_auto_suppressed
+            && self.displayed.is_some()
+        {
+            self.toggle_borderless(window, cx);
+        }
     }
 
     fn refresh_thumb_cache_stats(&mut self, cx: &mut Context<Self>) {
@@ -1076,6 +1095,9 @@ impl LumenApp {
         {
             self.preload_skipped.clear();
             self.preload_neighbors(cx);
+        }
+        if old.borderless_mode != self.settings.borderless_mode {
+            self.borderless_auto_suppressed = false;
         }
         cx.notify();
     }
@@ -1129,6 +1151,7 @@ impl LumenApp {
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.borderless_auto_suppressed = false;
         let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_dir() {
             self.open_folder(path, cx);
@@ -1192,6 +1215,7 @@ impl LumenApp {
     }
 
     fn open_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.borderless_auto_suppressed = false;
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         self.settings_open = false;
         self.open_generation += 1;
@@ -1589,11 +1613,21 @@ impl LumenApp {
             self.anim_generation += 1;
             self.anim_running = false;
             self.sync_animation(cx);
-            if self.borderless {
+            let auto_borderless = !self.borderless
+                && self.settings.borderless_mode
+                && !self.borderless_auto_suppressed
+                && !self.settings_open;
+            if self.borderless || auto_borderless {
                 let handle = self.window_handle;
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |this, window, cx| {
                         if !this.borderless {
+                            if this.settings.borderless_mode
+                                && !this.borderless_auto_suppressed
+                                && !this.settings_open
+                            {
+                                this.set_borderless(true, window, cx);
+                            }
                             return;
                         }
                         this.fit_borderless_window(window, cx);
@@ -2657,7 +2691,7 @@ impl LumenApp {
             div().flex().items_center().child(icon_button(
                 "title-back",
                 ICON_CHEVRON_LEFT,
-                cx.listener(|this, _: &ClickEvent, _window, cx| this.close_settings(cx)),
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
             ))
         } else {
             div()
@@ -3718,7 +3752,7 @@ impl Render for LumenApp {
                                     .cursor_pointer()
                                     .occlude()
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.set_borderless(false, window, cx);
+                                        this.exit_borderless_by_user(window, cx);
                                     }))
                                     .child(
                                         svg()

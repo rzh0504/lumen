@@ -305,11 +305,12 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
-    let (default_zoom, allow_upscale, preload, autoplay) = {
+    let (default_zoom, allow_upscale, borderless_mode, preload, autoplay) = {
         let settings = &app.settings;
         (
             settings.default_zoom,
             settings.fit_allow_upscale,
+            settings.borderless_mode,
             settings.preload_neighbors,
             settings.autoplay_animation,
         )
@@ -333,7 +334,19 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(page_header("浏览", "缩放、预加载与动图播放"))
+        .child(page_header("浏览", "缩放、无边框模式与加载"))
+        .child(section_label("模式"))
+        .child(group(vec![row(
+            "无边框贴图模式",
+            "打开图片时直接显示为无边框透明贴图窗口；可按 F10 或 Esc 临时切回普通窗口",
+            toggle(
+                "set-borderless-mode",
+                borderless_mode,
+                click(cx, |this, cx| {
+                    this.mutate_settings(cx, |s| s.borderless_mode = !s.borderless_mode);
+                }),
+            ),
+        )]))
         .child(section_label("缩放"))
         .child(group(vec![
             row(
