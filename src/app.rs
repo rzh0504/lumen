@@ -3405,7 +3405,11 @@ fn load_thumbnail(
         return Ok(image);
     }
 
-    let decoded = decode::decode_still_file(path)?;
+    let decoded = decode::decode_still_file_fit(
+        path,
+        thumbs::THUMB_MAX_WIDTH,
+        thumbs::THUMB_MAX_HEIGHT,
+    )?;
     let raster = match decoded {
         DecodedFile::Raster(raster) => raster,
         DecodedFile::Svg(bytes) => {
@@ -3429,10 +3433,12 @@ fn load_thumbnail(
         }
         DecodedFile::Animation(_) => anyhow::bail!("缩略图只解码首帧"),
     };
+    let width = raster.width;
+    let height = raster.height;
     let thumb = thumbs::resize_bgra(
-        &raster.bgra,
-        raster.width,
-        raster.height,
+        raster.bgra,
+        width,
+        height,
         thumbs::THUMB_MAX_WIDTH,
         thumbs::THUMB_MAX_HEIGHT,
     )?;

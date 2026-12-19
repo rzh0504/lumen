@@ -8,7 +8,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, RgbImage, Frames,
+    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, RgbaImage, Frames,
     imageops::FilterType,
 };
 
@@ -52,6 +52,23 @@ pub fn decode_file(path: &Path) -> Result<DecodedFile> {
 /// Decodes only the first frame; used for thumbnails of animated files.
 pub fn decode_still_file(path: &Path) -> Result<DecodedFile> {
     decode_file_inner(path, false)
+}
+
+/// Decodes a still scaled down to roughly `max_width` x `max_height` when the
+/// format supports fast reduced decoding (JPEG); other formats decode at full size.
+pub fn decode_still_file_fit(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Result<DecodedFile> {
+    if formats::is_webm(path) {
+        return decode_webm_file(path, false);
+    }
+    let bytes = fs::read(path).with_context(|| format!("读取文件失败：{}", path.display()))?;
+    if formats::is_svg(path) {
+        return Ok(DecodedFile::Svg(bytes));
+    }
+    decode_still_bytes_fit(&bytes, max_width, max_height).map(DecodedFile::Raster)
 }
 
 fn decode_file_inner(path: &Path, allow_animation: bool) -> Result<DecodedFile> {
@@ -102,6 +119,15 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedFile> {
 pub fn decode_still_bytes(bytes: &[u8]) -> Result<RasterImage> {
     let format = image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))?;
     decode_still_with_format(bytes, format)
+}
+
+pub fn decode_still_bytes_fit(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Result<RasterImage> {
+    let format = image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))?;
+    decode_still_with_format_fit(bytes, format, Some((max_width, max_height)))
 }
 
 pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
@@ -181,6 +207,17 @@ fn frame_delay_ms(delay: image::Delay) -> u32 {
 }
 
 fn decode_still_with_format(bytes: &[u8], format: ImageFormat) -> Result<RasterImage> {
+    decode_still_with_format_fit(bytes, format, None)
+}
+
+fn decode_still_with_format_fit(
+    bytes: &[u8],
+    format: ImageFormat,
+    fit: Option<(u32, u32)>,
+) -> Result<RasterImage> {
+    if format == ImageFormat::Jpeg {
+        return decode_jpeg_bgra(bytes, fit);
+    }
     match format {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes))?;
@@ -204,31 +241,24 @@ fn decode_still_with_format(bytes: &[u8], format: ImageFormat) -> Result<RasterI
                 return frame_to_raster(frame.context("解码 APNG 帧失败")?);
             }
         }
-        ImageFormat::Jpeg => {
-            if let Some(raster) = decode_jpeg_if_huge(bytes)? {
-                return Ok(raster);
-            }
-        }
         _ => {}
-    }
-
-    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions()
-        .context("读取图片尺寸失败")?;
-    let pixels = width as u64 * height as u64;
-    if format != ImageFormat::Jpeg && pixels > NON_JPEG_HARD_LIMIT {
-        bail!("图片尺寸过大（{width}×{height}）");
     }
 
     let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .context("创建解码器失败")?;
+    let (width, height) = decoder.dimensions();
     let orientation = decoder.orientation().context("读取方向信息失败")?;
+    let pixels = width as u64 * height as u64;
+    if pixels > NON_JPEG_HARD_LIMIT {
+        bail!("图片尺寸过大（{width}×{height}）");
+    }
+
     let mut image = DynamicImage::from_decoder(decoder).context("解码图片失败")?;
     image.apply_orientation(orientation);
 
     let mut downsampled_from = None;
-    if format != ImageFormat::Jpeg && pixels > MAX_DECODED_PIXELS {
+    if pixels > MAX_DECODED_PIXELS {
         let oriented_width = image.width();
         let oriented_height = image.height();
         let (target_width, target_height) =
@@ -252,62 +282,41 @@ fn decode_still_with_format(bytes: &[u8], format: ImageFormat) -> Result<RasterI
     })
 }
 
-/// Decodes oversized JPEGs with reduced-IDCT scaling instead of allocating the full frame.
-fn decode_jpeg_if_huge(bytes: &[u8]) -> Result<Option<RasterImage>> {
+/// Decodes JPEG directly to BGRA with zune-jpeg, optionally at a reduced IDCT
+/// scale no smaller than the requested fit box (used by thumbnails).
+fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage> {
     use zune_jpeg::JpegScale;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
-    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg)
-        .into_dimensions()
-        .context("读取 JPEG 尺寸失败")?;
-    if width as u64 * height as u64 <= MAX_DECODED_PIXELS {
-        return Ok(None);
-    }
+    const SCALES_SMALLEST_FIRST: [JpegScale; 7] = [
+        JpegScale::Eighth,
+        JpegScale::Quarter,
+        JpegScale::ThreeEighths,
+        JpegScale::Half,
+        JpegScale::FiveEighths,
+        JpegScale::ThreeQuarters,
+        JpegScale::SevenEighths,
+    ];
 
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder
         .decode_headers()
         .map_err(|err| anyhow!("JPEG 头部解析失败：{err:?}"))?;
+    let (source_width, source_height) = decoder
+        .dimensions()
+        .ok_or_else(|| anyhow!("读取 JPEG 尺寸失败"))?;
+    let (source_width, source_height) = (source_width as u32, source_height as u32);
     let orientation = decoder
         .exif()
         .and_then(|chunk| Orientation::from_exif_chunk(chunk))
         .unwrap_or(Orientation::NoTransforms);
-
-    const SCALES: [JpegScale; 7] = [
-        JpegScale::SevenEighths,
-        JpegScale::ThreeQuarters,
-        JpegScale::FiveEighths,
-        JpegScale::Half,
-        JpegScale::ThreeEighths,
-        JpegScale::Quarter,
-        JpegScale::Eighth,
-    ];
-    let scale = SCALES
-        .into_iter()
-        .find(|scale| {
-            decoder
-                .scaled_dimensions(*scale)
-                .is_some_and(|(w, h)| w as u64 * h as u64 <= MAX_DECODED_PIXELS)
-        })
-        .unwrap_or(JpegScale::Eighth);
-    let (scaled_width, scaled_height) = decoder
-        .scaled_dimensions(scale)
-        .context("无法计算 JPEG 缩放尺寸")?;
-    let buffer_len = decoder
-        .scaled_output_buffer_size(scale)
-        .context("无法计算 JPEG 输出缓冲区")?;
-    let mut buffer = vec![0u8; buffer_len];
-    decoder
-        .decode_scaled_into(scale, &mut buffer)
-        .map_err(|err| anyhow!("JPEG 降采样解码失败：{err:?}"))?;
-
-    let rgb = RgbImage::from_raw(scaled_width as u32, scaled_height as u32, buffer)
-        .ok_or_else(|| anyhow!("JPEG 像素缓冲区尺寸不符"))?;
-    let mut dynamic = DynamicImage::ImageRgb8(rgb);
-    dynamic.apply_orientation(orientation);
     let swaps_axes = matches!(
         orientation,
         Orientation::Rotate90
@@ -315,22 +324,97 @@ fn decode_jpeg_if_huge(bytes: &[u8]) -> Result<Option<RasterImage>> {
             | Orientation::Rotate90FlipH
             | Orientation::Rotate270FlipH
     );
-    let (source_width, source_height) = if swaps_axes {
-        (height, width)
+    let (oriented_width, oriented_height) = if swaps_axes {
+        (source_height, source_width)
     } else {
-        (width, height)
+        (source_width, source_height)
     };
-    let mut rgba = dynamic.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+
+    let mut chosen_scale = None;
+    let mut downsampled_from = None;
+    if let Some((max_width, max_height)) = fit {
+        let (target_width, target_height) =
+            fit_dimensions(oriented_width, oriented_height, max_width, max_height);
+        if (target_width, target_height) != (oriented_width, oriented_height) {
+            chosen_scale = SCALES_SMALLEST_FIRST.into_iter().find(|scale| {
+                decoder.scaled_dimensions(*scale).is_some_and(|(w, h)| {
+                    let (w, h) = if swaps_axes {
+                        (h as u32, w as u32)
+                    } else {
+                        (w as u32, h as u32)
+                    };
+                    w >= target_width && h >= target_height
+                })
+            });
+        }
+    } else if oriented_width as u64 * oriented_height as u64 > MAX_DECODED_PIXELS {
+        let scale = SCALES_SMALLEST_FIRST
+            .into_iter()
+            .rev()
+            .find(|scale| {
+                decoder
+                    .scaled_dimensions(*scale)
+                    .is_some_and(|(w, h)| w as u64 * h as u64 <= MAX_DECODED_PIXELS)
+            })
+            .unwrap_or(JpegScale::Eighth);
+        chosen_scale = Some(scale);
+        downsampled_from = Some((oriented_width, oriented_height));
     }
-    let (out_width, out_height) = rgba.dimensions();
-    Ok(Some(RasterImage {
-        width: out_width,
-        height: out_height,
-        bgra: rgba.into_raw(),
-        downsampled_from: Some((source_width, source_height)),
-    }))
+
+    let (mut width, mut height, mut bgra) = if let Some(scale) = chosen_scale {
+        let (width, height) = decoder
+            .scaled_dimensions(scale)
+            .context("无法计算 JPEG 缩放尺寸")?;
+        let buffer_len = decoder
+            .scaled_output_buffer_size(scale)
+            .context("无法计算 JPEG 输出缓冲区")?;
+        let mut buffer = vec![0u8; buffer_len];
+        decoder
+            .decode_scaled_into(scale, &mut buffer)
+            .map_err(|err| anyhow!("JPEG 降采样解码失败：{err:?}"))?;
+        (width as u32, height as u32, buffer)
+    } else {
+        let buffer_len = decoder
+            .output_buffer_size()
+            .context("无法计算 JPEG 输出缓冲区")?;
+        let mut buffer = vec![0u8; buffer_len];
+        decoder
+            .decode_into(&mut buffer)
+            .map_err(|err| anyhow!("JPEG 解码失败：{err:?}"))?;
+        (source_width, source_height, buffer)
+    };
+
+    if orientation != Orientation::NoTransforms {
+        // The buffer is already BGRA; orientation only moves pixels, so the
+        // RgbaImage container can be used purely for its geometry transforms.
+        let image = RgbaImage::from_raw(width, height, bgra)
+            .ok_or_else(|| anyhow!("JPEG 像素缓冲区尺寸不符"))?;
+        let mut dynamic = DynamicImage::ImageRgba8(image);
+        dynamic.apply_orientation(orientation);
+        let oriented = dynamic.into_rgba8();
+        let dims = oriented.dimensions();
+        width = dims.0;
+        height = dims.1;
+        bgra = oriented.into_raw();
+    }
+    Ok(RasterImage {
+        width,
+        height,
+        bgra,
+        downsampled_from,
+    })
+}
+
+fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let scale = (max_width as f64 / width as f64)
+        .min(max_height as f64 / height as f64)
+        .min(1.0);
+    let target_width = ((width as f64 * scale).round() as u32).max(1);
+    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    (target_width, target_height)
 }
 
 fn frame_to_raster(frame: Frame) -> Result<RasterImage> {
@@ -401,6 +485,15 @@ mod tests {
         bytes
     }
 
+    fn jpeg_bytes(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+        let mut bytes = Vec::new();
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+            .unwrap();
+        bytes
+    }
+
     #[test]
     fn decodes_png_to_bgra() {
         let decoded = decode_raster(&png_bytes([10, 20, 30, 255])).unwrap();
@@ -408,6 +501,31 @@ mod tests {
         assert_eq!(decoded.bgra.len(), 2 * 3 * 4);
         assert_eq!(&decoded.bgra[0..4], &[30, 20, 10, 255]);
         assert!(decoded.downsampled_from.is_none());
+    }
+
+    #[test]
+    fn decodes_jpeg_directly_to_bgra() {
+        let decoded = decode_raster(&jpeg_bytes(32, 24, [200, 40, 60])).unwrap();
+        assert_eq!((decoded.width, decoded.height), (32, 24));
+        let pixel = &decoded.bgra[0..4];
+        assert_eq!(pixel[3], 255);
+        assert!(pixel[0] < 110, "blue channel should be low: {pixel:?}");
+        assert!(pixel[1] < 100, "green channel should be low: {pixel:?}");
+        assert!(pixel[2] > 150, "red channel should be high: {pixel:?}");
+    }
+
+    #[test]
+    fn jpeg_fit_uses_reduced_scale() {
+        let bytes = jpeg_bytes(256, 192, [120, 140, 160]);
+        let thumb = decode_still_bytes_fit(&bytes, 64, 48).unwrap();
+        assert_eq!((thumb.width, thumb.height), (64, 48));
+        assert_eq!(thumb.bgra.len(), 64 * 48 * 4);
+        assert_eq!(thumb.bgra[3], 255);
+        assert!(thumb.downsampled_from.is_none());
+
+        let small = jpeg_bytes(64, 48, [120, 140, 160]);
+        let full = decode_still_bytes_fit(&small, 144, 96).unwrap();
+        assert_eq!((full.width, full.height), (64, 48));
     }
 
     #[test]

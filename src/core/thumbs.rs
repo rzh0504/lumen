@@ -132,7 +132,7 @@ pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) 
 
 /// Downscales BGRA8 pixels without caring about channel order.
 pub fn resize_bgra(
-    bgra: &[u8],
+    bgra: Vec<u8>,
     width: u32,
     height: u32,
     max_width: u32,
@@ -147,13 +147,14 @@ pub fn resize_bgra(
         return Ok(RasterImage {
             width,
             height,
-            bgra: bgra.to_vec(),
+            bgra,
             downsampled_from: None,
         });
     }
-    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra.to_vec())
+    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra)
         .ok_or_else(|| anyhow::anyhow!("像素缓冲区尺寸不符"))?;
-    let resized = image::imageops::resize(&buffer, target_width, target_height, FilterType::Triangle);
+    let resized =
+        image::imageops::resize(&buffer, target_width, target_height, FilterType::Triangle);
     Ok(RasterImage {
         width: target_width,
         height: target_height,
@@ -210,11 +211,11 @@ mod tests {
     #[test]
     fn resize_bgra_produces_scaled_pixels() {
         let pixels = vec![10u8; 4 * 4 * 4];
-        let thumb = resize_bgra(&pixels, 4, 4, 2, 2).unwrap();
+        let thumb = resize_bgra(pixels.clone(), 4, 4, 2, 2).unwrap();
         assert_eq!((thumb.width, thumb.height), (2, 2));
         assert_eq!(thumb.bgra.len(), 2 * 2 * 4);
         assert!(thumb.bgra.iter().all(|&byte| byte == 10));
-        assert!(resize_bgra(&pixels, 4, 4, 4, 4).unwrap().bgra == pixels);
-        assert!(resize_bgra(&pixels[..3], 4, 4, 2, 2).is_err());
+        assert!(resize_bgra(pixels.clone(), 4, 4, 4, 4).unwrap().bgra == pixels);
+        assert!(resize_bgra(pixels[..3].to_vec(), 4, 4, 2, 2).is_err());
     }
 }
