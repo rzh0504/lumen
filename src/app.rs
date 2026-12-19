@@ -1742,8 +1742,38 @@ impl LumenApp {
         self.anim_running = true;
         let generation = self.anim_generation;
         cx.spawn(async move |this, cx| {
+            let mut deadline = match this.update(cx, |this, cx| {
+                if this.anim_generation != generation || cx.reduce_motion() {
+                    return None;
+                }
+                let displayed = this.displayed.as_ref()?;
+                let count = displayed.image.frame_count();
+                if count <= 1 {
+                    return None;
+                }
+                let frame = this.anim_frame % count;
+                Some(Duration::from_millis(animation_frame_delay(
+                    &displayed.image,
+                    frame,
+                )))
+            }) {
+                Ok(Some(delay)) => Instant::now() + delay,
+                _ => {
+                    let _ = this.update(cx, |this, _| {
+                        if this.anim_generation == generation {
+                            this.anim_running = false;
+                        }
+                    });
+                    return;
+                }
+            };
             loop {
-                let delay = match this.update(cx, |this, cx| {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let now = Instant::now();
+                let step = this.update(cx, |this, cx| {
                     if this.anim_generation != generation || cx.reduce_motion() {
                         return None;
                     }
@@ -1752,41 +1782,42 @@ impl LumenApp {
                     if count <= 1 {
                         return None;
                     }
-                    let frame = this.anim_frame % count;
-                    let (numer, denom) = displayed.image.delay(frame).numer_denom_ms();
-                    let millis = if denom == 0 {
-                        100
-                    } else {
-                        (numer as u64 / denom as u64).max(20)
-                    };
-                    Some(Duration::from_millis(millis))
-                }) {
-                    Ok(Some(delay)) => delay,
-                    _ => break,
-                };
-                cx.background_executor().timer(delay).await;
-                let advanced = this.update(cx, |this, cx| {
-                    if this.anim_generation != generation || cx.reduce_motion() {
-                        return false;
+                    let mut late = now.saturating_duration_since(deadline);
+                    let mut frame = (this.anim_frame + 1) % count;
+                    let mut delay = Duration::from_millis(animation_frame_delay(
+                        &displayed.image,
+                        frame,
+                    ));
+                    let mut skipped = 0usize;
+                    let max_skips = count.min(256);
+                    while late >= delay && skipped < max_skips {
+                        late -= delay;
+                        frame = (frame + 1) % count;
+                        delay = Duration::from_millis(animation_frame_delay(
+                            &displayed.image,
+                            frame,
+                        ));
+                        skipped += 1;
                     }
-                    let Some(displayed) = this.displayed.as_ref() else {
-                        return false;
-                    };
-                    let count = displayed.image.frame_count();
-                    if count <= 1 {
-                        return false;
+                    if skipped == max_skips {
+                        late = Duration::ZERO;
                     }
-                    this.anim_frame = (this.anim_frame + 1) % count;
+                    this.anim_frame = frame;
                     cx.notify();
-                    true
+                    Some((delay, late))
                 });
-                if !matches!(advanced, Ok(true)) {
-                    let _ = this.update(cx, |this, _| {
-                        if this.anim_generation == generation {
-                            this.anim_running = false;
-                        }
-                    });
-                    break;
+                match step {
+                    Ok(Some((delay, late))) => {
+                        deadline = now - late + delay;
+                    }
+                    _ => {
+                        let _ = this.update(cx, |this, _| {
+                            if this.anim_generation == generation {
+                                this.anim_running = false;
+                            }
+                        });
+                        break;
+                    }
                 }
             }
         })
@@ -4176,6 +4207,15 @@ fn loaded_from_svg(
         format_label,
         file_size,
     })
+}
+
+fn animation_frame_delay(image: &RenderImage, frame: usize) -> u64 {
+    let (numer, denom) = image.delay(frame).numer_denom_ms();
+    if denom == 0 {
+        100
+    } else {
+        (numer as u64 / denom as u64).max(20)
+    }
 }
 
 fn render_image_bytes(image: &RenderImage) -> usize {
