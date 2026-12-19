@@ -3359,7 +3359,8 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
             })
         }
         DecodedFile::Svg(bytes) => {
-            let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
+            let parsed = svg_renderer.parse_svg(&bytes)?;
+            let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
             let image_size = image.size(0);
             let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
             let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
@@ -3370,7 +3371,7 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
                 1.0
             };
             if (scale - 1.0).abs() > f32::EPSILON {
-                image = svg_renderer.render_single_frame(&bytes, scale)?;
+                image = svg_renderer.render_parsed(&parsed, scale)?;
             }
             let image_size = image.size(0);
             Ok(LoadedImage {
@@ -3413,12 +3414,13 @@ fn load_thumbnail(
     let raster = match decoded {
         DecodedFile::Raster(raster) => raster,
         DecodedFile::Svg(bytes) => {
-            let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
+            let parsed = svg_renderer.parse_svg(&bytes)?;
+            let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
             let image_size = image.size(0);
             let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
             if longest > 0 && longest < thumbs::THUMB_MAX_WIDTH {
                 let scale = (thumbs::THUMB_MAX_WIDTH as f32 / longest as f32).min(8.0);
-                image = svg_renderer.render_single_frame(&bytes, scale)?;
+                image = svg_renderer.render_parsed(&parsed, scale)?;
             }
             let image_size = image.size(0);
             let width = image_size.width.0.max(0) as u32;
