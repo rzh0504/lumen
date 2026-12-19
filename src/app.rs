@@ -54,6 +54,7 @@ const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
 const THUMB_GAP: f32 = 6.0;
+const FILMSTRIP_HOT_ZONE: f32 = 120.0;
 const SVG_MIN_LONG_SIDE: u32 = 1024;
 const SVG_MAX_LONG_SIDE: u32 = 4096;
 const SLIDER_WIDTH: f32 = 120.0;
@@ -120,9 +121,9 @@ pub struct LumenApp {
     settings_section: SettingsSection,
     thumb_cache_stats: Option<(usize, u64)>,
     last_viewport_width: f32,
-    viewer_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     slider_drag: bool,
+    filmstrip_visible: bool,
     zoom_menu_open: bool,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
@@ -175,9 +176,9 @@ impl LumenApp {
             settings_section: SettingsSection::General,
             thumb_cache_stats: None,
             last_viewport_width: 1120.0,
-            viewer_bounds: Rc::new(RefCell::new(None)),
             slider_bounds: Rc::new(RefCell::new(None)),
             slider_drag: false,
+            filmstrip_visible: false,
             zoom_menu_open: false,
             entries: Vec::new(),
             dir: None,
@@ -380,6 +381,7 @@ impl LumenApp {
         self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
+        self.filmstrip_visible = false;
         self.load_font_names(cx);
         self.refresh_thumb_cache_stats();
         cx.notify();
@@ -1062,36 +1064,14 @@ impl LumenApp {
     }
 
     fn viewer_size(&self, window: &Window) -> SizeF {
-        if let Some(bounds) = self.viewer_bounds.borrow().as_ref()
-            && f32::from(bounds.size.width) > 0.5
-            && f32::from(bounds.size.height) > 0.5
-        {
-            return SizeF {
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            };
-        }
         let total = viewport_size(window);
-        let bars = TITLEBAR_HEIGHT
-            + BOTTOM_BAR_HEIGHT
-            + if !self.settings_open && self.entries.len() > 1 {
-                FILMSTRIP_HEIGHT
-            } else {
-                0.0
-            };
         SizeF {
             width: total.width,
-            height: (total.height - bars).max(1.0),
+            height: (total.height - TITLEBAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(1.0),
         }
     }
 
     fn viewer_origin(&self, _window: &Window) -> PointF {
-        if let Some(bounds) = self.viewer_bounds.borrow().as_ref() {
-            return PointF {
-                x: f32::from(bounds.origin.x),
-                y: f32::from(bounds.origin.y),
-            };
-        }
         PointF {
             x: 0.0,
             y: TITLEBAR_HEIGHT,
@@ -1338,14 +1318,32 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.slider_drag {
+        if self.slider_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.slider_drag = false;
+            } else {
+                self.update_slider_zoom(f32::from(event.position.x), window, cx);
+                return;
+            }
+        }
+        if self.settings_open || self.displayed.is_none() {
             return;
         }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.slider_drag = false;
-            return;
+        let origin = self.viewer_origin(window);
+        let viewer = self.viewer_size(window);
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        let in_viewer = x >= origin.x
+            && x <= origin.x + viewer.width
+            && y >= origin.y
+            && y <= origin.y + viewer.height;
+        let show = self.entries.len() > 1
+            && in_viewer
+            && y >= origin.y + viewer.height - FILMSTRIP_HOT_ZONE;
+        if show != self.filmstrip_visible {
+            self.filmstrip_visible = show;
+            cx.notify();
         }
-        self.update_slider_zoom(f32::from(event.position.x), window, cx);
     }
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -1531,8 +1529,6 @@ impl LumenApp {
             } else {
                 0
             };
-            let viewer_bounds = self.viewer_bounds.clone();
-
             div()
                 .id("lumen-viewer")
                 .size_full()
@@ -1545,9 +1541,7 @@ impl LumenApp {
                 .on_pinch(cx.listener(Self::on_pinch))
                 .child(
                     canvas(
-                        move |bounds, _, _| {
-                            *viewer_bounds.borrow_mut() = Some(bounds);
-                        },
+                        |_, _, _| {},
                         move |bounds, _, window, _| {
                             let pixel_scale = window.scale_factor();
                             let viewport = SizeF {
@@ -1613,7 +1607,7 @@ impl LumenApp {
         }
     }
 
-    fn render_filmstrip(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_filmstrip(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let items: Vec<AnyElement> = self
             .filmstrip_range()
             .map(|i| {
@@ -1634,10 +1628,14 @@ impl LumenApp {
                     .p(px(2.))
                     .rounded(px(5.))
                     .border_1()
-                    .border_color(rgb(if is_current { palette().text } else { palette().filmstrip_bg }))
+                    .border_color(if is_current {
+                        rgb(palette().text)
+                    } else {
+                        rgb(0x000000).opacity(0.0)
+                    })
                     .cursor_pointer()
                     .when(!is_current, |el| {
-                        el.opacity(0.55).hover(|style| style.opacity(1.0))
+                        el.opacity(0.6).hover(|style| style.opacity(1.0))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.show_index(i, cx);
@@ -1648,12 +1646,17 @@ impl LumenApp {
             .collect();
 
         div()
+            .id("lumen-filmstrip")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
             .h(px(FILMSTRIP_HEIGHT))
             .w_full()
-            .flex_none()
-            .bg(rgb(palette().filmstrip_bg))
+            .bg(rgb(0x101010).opacity(0.62))
             .border_t_1()
-            .border_color(rgb(palette().border))
+            .border_color(rgb(0xFFFFFF).opacity(0.07))
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -1950,7 +1953,7 @@ impl LumenApp {
         ];
         let bottom = BOTTOM_BAR_HEIGHT
             + 6.0
-            + if self.entries.len() > 1 {
+            + if self.filmstrip_visible && self.entries.len() > 1 {
                 FILMSTRIP_HEIGHT
             } else {
                 0.0
@@ -2044,11 +2047,11 @@ impl Render for LumenApp {
             );
         } else {
             let viewer = self.render_viewer(window, cx);
-            root = root
-                .child(div().flex_1().min_h(px(0.)).relative().child(viewer));
-            if self.entries.len() > 1 {
-                root = root.child(self.render_filmstrip(cx));
+            let mut viewer_area = div().flex_1().min_h(px(0.)).relative().child(viewer);
+            if self.entries.len() > 1 && self.filmstrip_visible {
+                viewer_area = viewer_area.child(self.render_filmstrip(cx));
             }
+            root = root.child(viewer_area);
             let bottom_bar = self.render_bottom_bar(window, cx);
             root = root.child(bottom_bar);
             if self.menu_open {
@@ -2065,7 +2068,7 @@ impl Render for LumenApp {
             } else {
                 BOTTOM_BAR_HEIGHT
                     + 16.0
-                    + if self.entries.len() > 1 {
+                    + if self.filmstrip_visible && self.entries.len() > 1 {
                         FILMSTRIP_HEIGHT
                     } else {
                         0.0
