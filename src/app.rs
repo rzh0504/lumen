@@ -3602,12 +3602,17 @@ impl Render for LumenApp {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(2.))
-                        .flex_1()
+                        .gap(px(1.))
                         .min_w(px(0.))
+                        .max_w(px(444.))
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(0x101010).opacity(0.72))
+                        .border_1()
+                        .border_color(rgb(0xFFFFFF).opacity(0.1))
                         .child(
                             div()
-                                .w_full()
                                 .max_w(px(420.))
                                 .truncate()
                                 .text_size(px(13.))
@@ -3618,8 +3623,8 @@ impl Render for LumenApp {
                     if let Some(zoom_text) = zoom_text {
                         label = label.child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(rgb(palette().text_secondary))
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette().text))
                                 .child(zoom_text),
                         );
                     }
