@@ -34,7 +34,7 @@ Launching `lumen` again forwards the file to the running window.
 
 - The window uses a custom-drawn title bar (drag, double-click maximize, Snap layouts, minimize / maximize / close are native Windows behaviors).
 - Layout follows Windows 11 Photos: title bar, viewer, filmstrip (multi-image folders) and bottom bar with metadata, zoom slider and zoom presets.
-- Settings live in `%APPDATA%\lumen\settings.json` (canvas color, default zoom, fit upscaling, preload, animation autoplay, memory cache budget, window bounds).
+- Settings live in `%APPDATA%\lumen\settings.json` (UI font, canvas color, default zoom, fit upscaling, preload, animation autoplay, memory cache budget, window bounds).
 - Thumbnails are cached in `%LOCALAPPDATA%\lumen\thumbs`; settings → 性能 can clear the cache.
 - Settings → 文件关联 can register/unregister Lumen under Explorer's "Open with" entries (HKCU only).
 - GIF / WebP / APNG / WebM animations play automatically (animations over 256 MB decode budgets fall back to the first frame; WebM is capped at 1200 frames and drops alpha).

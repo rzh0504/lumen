@@ -21,7 +21,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     let section = app.settings_section;
     let sidebar = sidebar(section, cx);
     let content = match section {
-        SettingsSection::General => general_section(app, cx),
+        SettingsSection::General => appearance_section(app, cx),
         SettingsSection::Browsing => browsing_section(app, cx),
         SettingsSection::Performance => performance_section(app, cx),
         SettingsSection::Associations => associations_section(cx),
@@ -30,7 +30,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     div()
         .size_full()
         .flex()
-        .bg(rgb(PAGE_BG))
+        .bg(rgb(palette().surface))
         .child(sidebar)
         .child(
             div()
@@ -43,7 +43,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                         .w(px(760.))
                         .pl(px(48.))
                         .pr(px(32.))
-                        .py(px(34.))
+                        .py(px(30.))
                         .child(content),
                 ),
         )
@@ -51,43 +51,27 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 
 fn sidebar(current: SettingsSection, cx: &mut Context<LumenApp>) -> Div {
     let nav = [
-        (SettingsSection::General, "常规", ICON_SLIDERS),
+        (SettingsSection::General, "外观", ICON_PALETTE),
         (SettingsSection::Browsing, "浏览", ICON_EYE),
         (SettingsSection::Performance, "性能", ICON_GAUGE),
         (SettingsSection::Associations, "文件关联", ICON_LINK),
         (SettingsSection::About, "关于", ICON_INFO),
     ];
     div()
-        .w(px(212.))
+        .w(px(216.))
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(SURFACE))
+        .bg(rgb(palette().surface))
         .border_r_1()
-        .border_color(rgb(BORDER))
-        .child(
-            div()
-                .h(px(52.))
-                .px(px(16.))
-                .flex()
-                .items_center()
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child("设置"),
-                ),
-        )
+        .border_color(rgb(palette().border))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .px(px(8.))
-                .pt(px(6.))
+                .pt(px(18.))
                 .children(nav.into_iter().map(|(section, label, icon)| {
                     nav_item(
                         label,
@@ -95,6 +79,7 @@ fn sidebar(current: SettingsSection, cx: &mut Context<LumenApp>) -> Div {
                         section == current,
                         click(cx, move |this, cx| {
                             this.settings_section = section;
+                            this.font_list_open = false;
                             cx.notify();
                         }),
                     )
@@ -103,43 +88,76 @@ fn sidebar(current: SettingsSection, cx: &mut Context<LumenApp>) -> Div {
         .child(div().flex_1())
         .child(
             div()
-                .px(px(16.))
-                .pb(px(14.))
+                .px(px(18.))
+                .pb(px(16.))
                 .text_size(px(11.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child(format!("Lumen {}", env!("CARGO_PKG_VERSION"))),
         )
 }
 
-fn nav_item(label: &'static str, icon: &'static str, active: bool, on_click: ClickHandler) -> Stateful<Div> {
+fn nav_item(
+    label: &'static str,
+    icon: &'static str,
+    active: bool,
+    on_click: ClickHandler,
+) -> Stateful<Div> {
     div()
         .id(label)
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(px(5.))
+        .relative()
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(4.))
         .flex()
         .items_center()
         .gap(px(10.))
         .cursor_pointer()
         .text_size(px(13.))
-        .text_color(rgb(if active { TEXT } else { TEXT_SECONDARY }))
-        .when(active, |el| el.bg(rgb(SURFACE_ACTIVE)))
-        .when(!active, |el| el.hover(|style| style.bg(rgb(SURFACE_HOVER))))
+        .text_color(rgb(if active {
+            palette().text
+        } else {
+            palette().text_secondary
+        }))
+        .when(active, |el| el.bg(rgb(palette().item_hover)))
+        .when(!active, |el| el.hover(|style| style.bg(rgb(palette().item_hover))))
         .on_click(on_click)
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(10.))
+                    .bottom(px(10.))
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .bg(rgb(palette().accent)),
+            )
+        })
         .child(
             svg()
                 .path(icon)
                 .size(px(15.))
-                .text_color(rgb(if active { TEXT } else { TEXT_MUTED })),
+                .text_color(rgb(if active {
+                    palette().text
+                } else {
+                    palette().text_muted
+                })),
         )
         .child(label)
 }
 
-fn general_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
-    let (canvas, remember_window) = {
+fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
+    let (canvas, remember_window, ui_font) = {
         let settings = &app.settings;
-        (settings.canvas, settings.remember_window)
+        (settings.canvas, settings.remember_window, settings.ui_font.clone())
     };
+    let font_list_open = app.font_list_open;
+    let font_names = if font_list_open {
+        app.font_names.clone()
+    } else {
+        Vec::new()
+    };
+
     let canvas_options = vec![
         (
             "深色",
@@ -162,30 +180,125 @@ fn general_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                 this.mutate_settings(cx, |s| s.canvas = CanvasColor::Gray);
             }),
         ),
+        (
+            "浅色",
+            canvas == CanvasColor::Light,
+            click(cx, |this, cx| {
+                this.mutate_settings(cx, |s| s.canvas = CanvasColor::Light);
+            }),
+        ),
     ];
+
+    let font_button = div()
+        .id("font-select")
+        .w(px(200.))
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(4.))
+        .bg(rgb(palette().control_bg))
+        .border_1()
+        .border_color(rgb(palette().border_strong))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .text_color(rgb(palette().text))
+        .hover(|style| style.bg(rgb(palette().surface_hover)))
+        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+            this.font_list_open = !this.font_list_open;
+            cx.notify();
+        }))
+        .child(div().truncate().child(ui_font.clone()))
+        .child(
+            svg()
+                .path(ICON_CHEVRON_DOWN)
+                .size(px(13.))
+                .text_color(rgb(palette().text_muted)),
+        );
+
+    let mut font_card = card().child(row(
+        "界面字体",
+        "应用于标题栏、工具栏与设置页文字；列表内按字体本身预览",
+        font_button,
+    ));
+    if font_list_open && !font_names.is_empty() {
+        font_card = font_card.child(card_divider());
+        let mut list = div()
+            .id("font-list-scroll")
+            .max_h(px(252.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(4.));
+        for (index, name) in font_names.into_iter().enumerate() {
+            let selected = name.eq_ignore_ascii_case(&ui_font);
+            let value = name.clone();
+            let display = name.clone();
+            let mut item = div()
+                .id(("font-item", index))
+                .h(px(32.))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(palette().item_hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.font_list_open = false;
+                    let chosen = value.clone();
+                    this.mutate_settings(cx, move |s| s.ui_font = chosen);
+                }))
+                .child(
+                    div()
+                        .font_family(name)
+                        .text_size(px(13.))
+                        .text_color(rgb(if selected {
+                            palette().text
+                        } else {
+                            palette().text_secondary
+                        }))
+                        .truncate()
+                        .child(display),
+                );
+            if selected {
+                item = item.child(
+                    svg()
+                        .path(ICON_CHECK)
+                        .size(px(14.))
+                        .text_color(rgb(palette().accent)),
+                );
+            }
+            list = list.child(item);
+        }
+        font_card = font_card.child(list);
+    }
+
     div()
         .flex()
         .flex_col()
-        .child(page_header("常规", "窗口行为与画布背景"))
-        .child(section_label("窗口"))
-        .child(group(vec![
-            row(
-                "记住窗口位置和大小",
-                "下次启动时恢复上次关闭时的窗口位置与尺寸",
-                toggle(
-                    "set-remember-window",
-                    remember_window,
-                    click(cx, |this, cx| {
-                        this.mutate_settings(cx, |s| s.remember_window = !s.remember_window);
-                    }),
-                ),
-            ),
-        ]))
-        .child(section_label("画布背景"))
+        .child(page_header("外观", "界面字体与画布背景"))
+        .child(section_label("字体"))
+        .child(font_card)
+        .child(section_label("画布"))
         .child(group(vec![row(
             "查看图片时的背景色",
-            "衬托图片画面的中性底色，不影响界面主题",
+            "衬托图片画面的底色，不影响界面主题",
             segmented("set-canvas", canvas_options),
+        )]))
+        .child(section_label("窗口"))
+        .child(group(vec![row(
+            "记住窗口位置和大小",
+            "下次启动时恢复上次关闭时的窗口位置与尺寸",
+            toggle(
+                "set-remember-window",
+                remember_window,
+                click(cx, |this, cx| {
+                    this.mutate_settings(cx, |s| s.remember_window = !s.remember_window);
+                }),
+            ),
         )]))
 }
 
@@ -349,7 +462,7 @@ fn associations_section(cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn about_section() -> Div {
-    let shortcuts: [(&str, &str); 10] = [
+    let shortcuts: [(&str, &str); 11] = [
         ("打开文件", "Ctrl+O"),
         ("打开文件夹", "Ctrl+Shift+O"),
         ("打开设置", "Ctrl+,"),
@@ -357,6 +470,7 @@ fn about_section() -> Div {
         ("第一张 / 最后一张", "Home / End"),
         ("适应窗口 / 100%", "0 / 1"),
         ("放大 / 缩小", "= / -"),
+        ("全屏", "F11"),
         ("缩放（以光标为中心）", "滚轮"),
         ("平移", "按住左键拖动"),
         ("切换适应 / 100%", "双击"),
@@ -371,7 +485,7 @@ fn about_section() -> Div {
             format!("版本 {} · Windows 优先的看图工具", env!("CARGO_PKG_VERSION")),
             div()
                 .text_size(px(12.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child("基于 GPUI 0.3.0"),
         )]))
         .child(section_label("快捷键"))
@@ -390,48 +504,56 @@ fn page_header(title: &'static str, subtitle: &'static str) -> Div {
         .flex()
         .flex_col()
         .gap(px(4.))
-        .pb(px(22.))
+        .pb(px(20.))
         .child(
             div()
-                .text_size(px(20.))
+                .text_size(px(24.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .child(title),
         )
         .child(
             div()
                 .text_size(px(13.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child(subtitle),
         )
 }
 
 fn section_label(label: &'static str) -> Div {
     div()
-        .pt(px(20.))
+        .pt(px(22.))
         .pb(px(8.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(TEXT_MUTED))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette().text_secondary))
         .child(label)
 }
 
-fn group(rows: Vec<Div>) -> Div {
-    let mut group = div()
+fn card() -> Div {
+    div()
         .flex()
         .flex_col()
-        .rounded(px(8.))
-        .bg(rgb(SURFACE))
+        .rounded(px(6.))
+        .bg(rgb(palette().surface_elevated))
         .border_1()
-        .border_color(rgb(BORDER))
-        .overflow_hidden();
+        .border_color(rgb(palette().border))
+        .overflow_hidden()
+}
+
+fn card_divider() -> Div {
+    div().h(px(1.)).bg(rgb(palette().border))
+}
+
+fn group(rows: Vec<Div>) -> Div {
+    let mut container = card();
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
-            group = group.child(div().h(px(1.)).bg(rgb(BORDER)));
+            container = container.child(card_divider());
         }
-        group = group.child(row.px(px(16.)).py(px(14.)));
+        container = container.child(row);
     }
-    group
+    container
 }
 
 fn row(
@@ -444,6 +566,8 @@ fn row(
         .items_center()
         .justify_between()
         .gap(px(24.))
+        .px(px(16.))
+        .py(px(14.))
         .child(
             div()
                 .flex()
@@ -454,13 +578,13 @@ fn row(
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .child(title.into()),
                 )
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(description.into()),
                 ),
         )
@@ -473,10 +597,12 @@ fn shortcut_row(action: &'static str, keys: &'static str) -> Div {
         .items_center()
         .justify_between()
         .gap(px(24.))
+        .px(px(16.))
+        .py(px(12.))
         .child(
             div()
                 .text_size(px(13.))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(palette().text_secondary))
                 .child(action),
         )
         .child(
@@ -486,12 +612,12 @@ fn shortcut_row(action: &'static str, keys: &'static str) -> Div {
                 .flex()
                 .items_center()
                 .rounded(px(4.))
-                .bg(rgb(SURFACE_ELEVATED))
+                .bg(rgb(palette().control_bg))
                 .border_1()
-                .border_color(rgb(BORDER_STRONG))
+                .border_color(rgb(palette().border))
                 .text_size(px(12.))
                 .font_family("Consolas")
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .child(keys),
         )
 }
@@ -500,20 +626,34 @@ fn toggle(id: &'static str, on: bool, on_click: ClickHandler) -> Stateful<Div> {
     div()
         .id(id)
         .relative()
-        .w(px(34.))
+        .w(px(40.))
         .h(px(20.))
         .rounded_full()
-        .bg(rgb(if on { ACCENT } else { SWITCH_OFF }))
+        .bg(rgb(if on {
+            palette().accent
+        } else {
+            palette().control_bg
+        }))
+        .border_1()
+        .border_color(rgb(if on {
+            palette().accent
+        } else {
+            palette().border_strong
+        }))
         .cursor_pointer()
         .on_click(on_click)
         .child(
             div()
                 .absolute()
-                .top(px(2.))
-                .left(px(if on { 16. } else { 2. }))
-                .size(px(16.))
+                .top(px(3.))
+                .left(px(if on { 23. } else { 3. }))
+                .size(px(12.))
                 .rounded_full()
-                .bg(rgb(0xFFFFFF)),
+                .bg(rgb(if on {
+                    palette().accent_text
+                } else {
+                    palette().text_secondary
+                })),
         )
 }
 
@@ -523,10 +663,10 @@ fn segmented(id_prefix: &'static str, options: Vec<(&'static str, bool, ClickHan
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(px(6.))
-        .bg(rgb(PAGE_BG))
+        .rounded(px(4.))
+        .bg(rgb(palette().control_bg))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(palette().border))
         .children(
             options
                 .into_iter()
@@ -534,16 +674,20 @@ fn segmented(id_prefix: &'static str, options: Vec<(&'static str, bool, ClickHan
                 .map(|(index, (label, selected, on_click))| {
                     div()
                         .id((id_prefix, index))
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(10.))
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
+                        .rounded(px(3.))
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(rgb(if selected { TEXT } else { TEXT_SECONDARY }))
-                        .when(selected, |el| el.bg(rgb(SURFACE_ACTIVE)))
-                        .when(!selected, |el| el.hover(|style| style.bg(rgb(SURFACE_HOVER))))
+                        .text_color(rgb(if selected {
+                            palette().text
+                        } else {
+                            palette().text_secondary
+                        }))
+                        .when(selected, |el| el.bg(rgb(palette().surface_active)))
+                        .when(!selected, |el| el.hover(|style| style.bg(rgb(palette().item_hover))))
                         .on_click(on_click)
                         .child(label)
                 }),
@@ -564,14 +708,24 @@ fn button(
     on_click: ClickHandler,
 ) -> Stateful<Div> {
     let (background, hover, border, text) = match kind {
-        ButtonKind::Primary => (ACCENT, ACCENT_HOVER, ACCENT, ACCENT_TEXT),
-        ButtonKind::Secondary => (SURFACE_ELEVATED, SURFACE_HOVER, BORDER_STRONG, TEXT),
+        ButtonKind::Primary => (
+            palette().accent,
+            palette().accent_hover,
+            palette().accent,
+            palette().accent_text,
+        ),
+        ButtonKind::Secondary => (
+            palette().control_bg,
+            palette().item_hover,
+            palette().border_strong,
+            palette().text,
+        ),
     };
     let mut element = div()
         .id(id)
-        .h(px(30.))
-        .px(px(12.))
-        .rounded(px(5.))
+        .h(px(32.))
+        .px(px(14.))
+        .rounded(px(4.))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -586,8 +740,8 @@ fn button(
         .on_click(on_click);
     if let Some(icon) = icon {
         let icon_color = match kind {
-            ButtonKind::Primary => ACCENT_TEXT,
-            ButtonKind::Secondary => TEXT_SECONDARY,
+            ButtonKind::Primary => palette().accent_text,
+            ButtonKind::Secondary => palette().text_secondary,
         };
         element = element.child(svg().path(icon).size(px(13.)).text_color(rgb(icon_color)));
     }

@@ -11,6 +11,7 @@ pub enum CanvasColor {
     Dark,
     Black,
     Gray,
+    Light,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +33,7 @@ pub struct StoredWindowBounds {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub ui_font: String,
     pub canvas: CanvasColor,
     pub remember_window: bool,
     pub default_zoom: DefaultZoom,
@@ -45,6 +47,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            ui_font: "Segoe UI".into(),
             canvas: CanvasColor::Dark,
             remember_window: true,
             default_zoom: DefaultZoom::Fit,
@@ -60,6 +63,10 @@ impl Default for Settings {
 impl Settings {
     pub fn normalize(&mut self) {
         self.cache_budget_mb = self.cache_budget_mb.clamp(64, 2048);
+        self.ui_font = self.ui_font.trim().chars().take(120).collect();
+        if self.ui_font.is_empty() {
+            self.ui_font = "Segoe UI".into();
+        }
         if let Some(bounds) = self.window_bounds {
             let valid = bounds.x.is_finite()
                 && bounds.y.is_finite()
@@ -134,7 +141,8 @@ mod tests {
     fn roundtrips_through_disk() {
         let path = temp_file("settings.json");
         let settings = Settings {
-            canvas: CanvasColor::Gray,
+            ui_font: "Microsoft YaHei UI".into(),
+            canvas: CanvasColor::Light,
             default_zoom: DefaultZoom::Actual,
             cache_budget_mb: 512,
             autoplay_animation: false,
@@ -167,6 +175,7 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.canvas, CanvasColor::Black);
         assert_eq!(loaded.cache_budget_mb, 2048);
+        assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.preload_neighbors);
         fs::remove_file(&path).unwrap();
     }

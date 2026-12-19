@@ -113,6 +113,8 @@ struct Notice {
 
 pub struct LumenApp {
     focus_handle: FocusHandle,
+    font_names: Vec<String>,
+    font_list_open: bool,
     settings: Settings,
     settings_open: bool,
     settings_section: SettingsSection,
@@ -166,6 +168,8 @@ impl LumenApp {
         });
         let mut app = Self {
             focus_handle,
+            font_names: Vec::new(),
+            font_list_open: false,
             settings,
             settings_open: false,
             settings_section: SettingsSection::General,
@@ -351,7 +355,12 @@ impl LumenApp {
             self.zoom_menu_open = false;
             cx.notify();
         } else if self.settings_open {
-            self.close_settings(cx);
+            if self.font_list_open {
+                self.font_list_open = false;
+            } else {
+                self.settings_open = false;
+            }
+            cx.notify();
         }
     }
 
@@ -368,10 +377,42 @@ impl LumenApp {
         self.settings_open = true;
         self.menu_open = false;
         self.zoom_menu_open = false;
+        self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
+        self.load_font_names(cx);
         self.refresh_thumb_cache_stats();
         cx.notify();
+    }
+
+    fn load_font_names(&mut self, cx: &mut Context<Self>) {
+        if !self.font_names.is_empty() {
+            return;
+        }
+        let mut pool: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .filter(|name| !name.is_empty() && !name.starts_with('@'))
+            .collect();
+        pool.sort_by_key(|name| name.to_lowercase());
+        pool.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let mut ordered = Vec::with_capacity(pool.len() + 6);
+        let mut wanted = vec![
+            self.settings.ui_font.clone(),
+            "Segoe UI".to_string(),
+            "Microsoft YaHei UI".to_string(),
+            "Microsoft YaHei".to_string(),
+            "SimSun".to_string(),
+            "Consolas".to_string(),
+        ];
+        for want in wanted.drain(..) {
+            if let Some(pos) = pool.iter().position(|name| name.eq_ignore_ascii_case(&want)) {
+                ordered.push(pool.remove(pos));
+            }
+        }
+        ordered.extend(pool);
+        self.font_names = ordered;
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -1361,13 +1402,13 @@ impl LumenApp {
                         .gap(px(8.))
                         .cursor_pointer()
                         .occlude()
-                        .bg(rgb(0x2C2C2C))
+                        .bg(rgb(palette().title_action_bg))
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .hover(|style| style.bg(rgb(0x383838)))
+                        .text_color(rgb(palette().text))
+                        .hover(|style| style.bg(rgb(palette().title_action_hover)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_file(cx)))
-                        .child(svg().path(ICON_FILE).size(px(15.)).text_color(rgb(TEXT)))
+                        .child(svg().path(ICON_FILE).size(px(15.)).text_color(rgb(palette().text)))
                         .child("打开"),
                 )
                 .child(icon_button(
@@ -1396,7 +1437,7 @@ impl LumenApp {
                         }),
                     )),
                 )
-                .child(div().w(px(1.)).h(px(18.)).bg(rgb(BORDER_STRONG)).mr(px(4.)));
+                .child(div().w(px(1.)).h(px(18.)).bg(rgb(palette().border_strong)).mr(px(4.)));
         }
         right = right
             .child(window_control_button(
@@ -1428,9 +1469,9 @@ impl LumenApp {
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_none()
-            .bg(rgb(SURFACE))
+            .bg(rgb(palette().surface))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             .flex()
             .items_center()
             .justify_between()
@@ -1452,7 +1493,7 @@ impl LumenApp {
                             .max_w(px(360.))
                             .truncate()
                             .text_size(px(12.5))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette().text_secondary))
                             .child(title_text),
                     ),
             )
@@ -1553,18 +1594,18 @@ impl LumenApp {
                     notice.message.clone(),
                     Some("把图片或 SVG 拖到这里 · 或按 Ctrl+O 打开文件"),
                     None,
-                    if notice.error { DANGER } else { TEXT },
+                    if notice.error { palette().danger } else { palette().text },
                 )
                 .into_any_element()
             } else if let Some(target) = &self.target {
-                empty_state(format!("正在打开 {}", display_name(target)), None, None, TEXT)
+                empty_state(format!("正在打开 {}", display_name(target)), None, None, palette().text)
                     .into_any_element()
             } else {
                 empty_state(
                     "拖入图片或文件夹".into(),
                     Some("或按 Ctrl+O 打开文件、Ctrl+Shift+O 打开文件夹"),
                     Some("支持 JPEG、PNG、WebP、GIF、APNG、SVG、WebM · Ctrl+, 打开设置"),
-                    TEXT,
+                    palette().text,
                 )
                 .into_any_element()
             };
@@ -1584,7 +1625,7 @@ impl LumenApp {
                         .w(px(THUMB_WIDTH))
                         .h(px(THUMB_HEIGHT))
                         .rounded(px(3.))
-                        .bg(rgb(SURFACE_ELEVATED))
+                        .bg(rgb(palette().surface_elevated))
                         .into_any_element(),
                 };
                 div()
@@ -1593,7 +1634,7 @@ impl LumenApp {
                     .p(px(2.))
                     .rounded(px(5.))
                     .border_1()
-                    .border_color(rgb(if is_current { TEXT } else { FILMSTRIP_BG }))
+                    .border_color(rgb(if is_current { palette().text } else { palette().filmstrip_bg }))
                     .cursor_pointer()
                     .when(!is_current, |el| {
                         el.opacity(0.55).hover(|style| style.opacity(1.0))
@@ -1610,9 +1651,9 @@ impl LumenApp {
             .h(px(FILMSTRIP_HEIGHT))
             .w_full()
             .flex_none()
-            .bg(rgb(FILMSTRIP_BG))
+            .bg(rgb(palette().filmstrip_bg))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             .flex()
             .items_center()
             .justify_center()
@@ -1649,28 +1690,28 @@ impl LumenApp {
             .min_w(px(0.))
             .overflow_hidden()
             .text_size(px(12.))
-            .text_color(rgb(TEXT_SECONDARY));
+            .text_color(rgb(palette().text_secondary));
         if let Some(displayed) = &self.displayed {
             left = left
-                .child(svg().path(ICON_IMAGE).size(px(14.)).text_color(rgb(TEXT_MUTED)))
+                .child(svg().path(ICON_IMAGE).size(px(14.)).text_color(rgb(palette().text_muted)))
                 .child(div().flex_none().child(displayed.format_label.clone()))
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(format!("{} × {}", displayed.width, displayed.height)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(format_bytes(displayed.file_size)),
                 );
             if let Some((source_width, source_height)) = displayed.downsampled_from {
                 left = left.child(
                     div()
                         .flex_none()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(format!("已降采样 {source_width}×{source_height}")),
                 );
             }
@@ -1691,7 +1732,7 @@ impl LumenApp {
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().text_muted))
                         .child(format!("{} / {}", self.index + 1, self.entries.len())),
                 )
         };
@@ -1709,8 +1750,8 @@ impl LumenApp {
             .cursor_pointer()
             .occlude()
             .text_size(px(12.))
-            .text_color(rgb(TEXT_SECONDARY))
-            .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+            .text_color(rgb(palette().text_secondary))
+            .hover(|style| style.bg(rgb(palette().surface_hover)))
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.zoom_menu_open = !this.zoom_menu_open;
                 this.menu_open = false;
@@ -1721,7 +1762,7 @@ impl LumenApp {
                 svg()
                     .path(ICON_CHEVRON_DOWN)
                     .size(px(12.))
-                    .text_color(rgb(TEXT_MUTED)),
+                    .text_color(rgb(palette().text_muted)),
             );
 
         let fit_button = icon_button(
@@ -1744,9 +1785,9 @@ impl LumenApp {
             .h(px(BOTTOM_BAR_HEIGHT))
             .w_full()
             .flex_none()
-            .bg(rgb(SURFACE))
+            .bg(rgb(palette().surface))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(palette().border))
             .flex()
             .items_center()
             .justify_between()
@@ -1798,7 +1839,7 @@ impl LumenApp {
                                 size: size(px(usable), px(track_height)),
                             },
                             Corners::all(px(2.)),
-                            rgb(0x4A4A4A),
+                            rgb(palette().slider_track),
                             Edges::all(px(0.)),
                             transparent,
                             BorderStyle::Solid,
@@ -1812,7 +1853,7 @@ impl LumenApp {
                                     size: size(px(filled), px(track_height)),
                                 },
                                 Corners::all(px(2.)),
-                                rgb(ACCENT),
+                                rgb(palette().accent),
                                 Edges::all(px(0.)),
                                 transparent,
                                 BorderStyle::Solid,
@@ -1828,7 +1869,7 @@ impl LumenApp {
                                 size: size(px(knob), px(knob)),
                             },
                             Corners::all(px(knob / 2.0)),
-                            rgb(0xFFFFFF),
+                            rgb(palette().slider_knob),
                             Edges::all(px(0.)),
                             transparent,
                             BorderStyle::Solid,
@@ -1848,9 +1889,9 @@ impl LumenApp {
             .w(px(228.))
             .py(px(4.))
             .rounded(px(6.))
-            .bg(rgb(SURFACE_ELEVATED))
+            .bg(rgb(palette().surface_elevated))
             .border_1()
-            .border_color(rgb(BORDER_STRONG))
+            .border_color(rgb(palette().border_strong))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1924,9 +1965,9 @@ impl LumenApp {
             .flex()
             .flex_col()
             .rounded(px(6.))
-            .bg(rgb(SURFACE_ELEVATED))
+            .bg(rgb(palette().surface_elevated))
             .border_1()
-            .border_color(rgb(BORDER_STRONG))
+            .border_color(rgb(palette().border_strong))
             .shadow_lg()
             .occlude();
         for (index, (label, target)) in items.into_iter().enumerate() {
@@ -1942,8 +1983,8 @@ impl LumenApp {
                     .cursor_pointer()
                     .occlude()
                     .text_size(px(12.5))
-                    .text_color(rgb(TEXT))
-                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+                    .text_color(rgb(palette().text))
+                    .hover(|style| style.bg(rgb(palette().surface_hover)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.zoom_menu_open = false;
                         match target {
@@ -1961,7 +2002,7 @@ impl LumenApp {
 impl Render for LumenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = if self.settings_open {
-            PAGE_BG
+            palette().surface
         } else {
             canvas_color(self.settings.canvas)
         };
@@ -1971,8 +2012,8 @@ impl Render for LumenApp {
             .relative()
             .size_full()
             .bg(rgb(background))
-            .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .text_color(rgb(palette().text))
+            .font_family(self.settings.ui_font.clone())
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_action(cx.listener(Self::on_open_file))
@@ -2052,9 +2093,9 @@ fn icon_button(
         .justify_center()
         .cursor_pointer()
         .occlude()
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+        .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(on_click)
-        .child(svg().path(icon).size(px(15.)).text_color(rgb(TEXT_SECONDARY)))
+        .child(svg().path(icon).size(px(15.)).text_color(rgb(palette().text_secondary)))
 }
 
 fn window_control_button(
@@ -2073,13 +2114,13 @@ fn window_control_button(
         .cursor_pointer()
         .occlude()
         .window_control_area(area)
-        .when(close, |el| el.hover(|style| style.bg(rgb(CLOSE_HOVER))))
-        .when(!close, |el| el.hover(|style| style.bg(rgb(SURFACE_HOVER))))
-        .child(svg().path(icon).size(px(14.)).text_color(rgb(TEXT)))
+        .when(close, |el| el.hover(|style| style.bg(rgb(palette().close_hover))))
+        .when(!close, |el| el.hover(|style| style.bg(rgb(palette().surface_hover))))
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(palette().text)))
 }
 
 fn horizontal_divider() -> Div {
-    div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(BORDER))
+    div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(palette().border))
 }
 
 fn menu_item(
@@ -2101,24 +2142,32 @@ fn menu_item(
         .cursor_pointer()
         .occlude()
         .text_size(px(13.))
-        .text_color(rgb(TEXT))
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+        .text_color(rgb(palette().text))
+        .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(on_click)
-        .child(svg().path(icon).size(px(14.)).text_color(rgb(TEXT_MUTED)))
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(palette().text_muted)))
         .child(div().flex_1().child(label))
         .child(
             div()
                 .text_size(px(12.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child(shortcut),
         )
 }
 
 fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
     let (background, border, icon_color) = if error {
-        (TOAST_ERROR_BG, TOAST_ERROR_BORDER, DANGER)
+        (
+            palette().toast_error_bg,
+            palette().toast_error_border,
+            palette().danger,
+        )
     } else {
-        (TOAST_SUCCESS_BG, TOAST_SUCCESS_BORDER, SUCCESS)
+        (
+            palette().toast_success_bg,
+            palette().toast_success_border,
+            palette().success,
+        )
     };
     div()
         .absolute()
@@ -2147,7 +2196,7 @@ fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .child(message.to_owned()),
                 ),
         )
@@ -2390,7 +2439,7 @@ fn empty_state(title: String, hint: Option<&str>, extra: Option<&str>, title_col
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .child(svg().path(ICON_IMAGE).size(px(30.)).text_color(rgb(TEXT_MUTED)))
+        .child(svg().path(ICON_IMAGE).size(px(30.)).text_color(rgb(palette().text_muted)))
         .child(
             div()
                 .pt(px(6.))
@@ -2403,7 +2452,7 @@ fn empty_state(title: String, hint: Option<&str>, extra: Option<&str>, title_col
         element = element.child(
             div()
                 .text_size(px(12.5))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(palette().text_secondary))
                 .child(hint.to_owned()),
         );
     }
@@ -2411,7 +2460,7 @@ fn empty_state(title: String, hint: Option<&str>, extra: Option<&str>, title_col
         element = element.child(
             div()
                 .text_size(px(12.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().text_muted))
                 .child(extra.to_owned()),
         );
     }
