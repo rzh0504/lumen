@@ -338,7 +338,7 @@ impl LumenApp {
             borderless_pending: false,
             borderless_chrome: None,
             sticker_drag: None,
-            borderless_pinned: true,
+            borderless_pinned: false,
             borderless_hover_side: None,
             sticker_pending_bounds: None,
             sticker_resize_scheduled: false,
@@ -597,7 +597,7 @@ impl LumenApp {
         self.borderless_hover_side = None;
         if borderless {
             self.preview = None;
-            self.borderless_pinned = true;
+            self.borderless_pinned = false;
             self.borderless_auto_suppressed = false;
             let (return_bounds, maximized) = match window.window_bounds() {
                 WindowBounds::Maximized(bounds) => (bounds, true),
@@ -3881,10 +3881,10 @@ fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
             DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsZoomed, SW_RESTORE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+            WS_SYSMENU, WS_THICKFRAME,
         };
         let hwnd = window_hwnd(window)?;
         unsafe {
@@ -3921,12 +3921,12 @@ fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
             );
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                None,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
             Some((old_style, old_ex_style))
         }
