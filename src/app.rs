@@ -192,7 +192,10 @@ impl LumenApp {
         window.focus(&focus_handle, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let bounds = window.bounds();
+            let bounds = match window.window_bounds() {
+                WindowBounds::Fullscreen(restore) => restore,
+                _ => window.bounds(),
+            };
             let _ = weak.update(cx, |this, _cx| this.persist_window_bounds(bounds));
             true
         });
@@ -2239,6 +2242,7 @@ impl LumenApp {
                 ICON_MINIMIZE,
                 WindowControlArea::Min,
                 false,
+                cx.listener(|_, _: &ClickEvent, window, _cx| window.minimize_window()),
             ))
             .child(window_control_button(
                 "win-max",
@@ -2249,12 +2253,20 @@ impl LumenApp {
                 },
                 WindowControlArea::Max,
                 false,
+                cx.listener(|_, _: &ClickEvent, window, _cx| {
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    } else {
+                        window.zoom_window();
+                    }
+                }),
             ))
             .child(window_control_button(
                 "win-close",
                 ICON_CLOSE,
                 WindowControlArea::Close,
                 true,
+                cx.listener(|_, _: &ClickEvent, window, _cx| close_window(window)),
             ));
 
         div()
@@ -3241,6 +3253,21 @@ fn begin_window_move(window: &Window) {
     }
 }
 
+fn close_window(window: &mut Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        if let Some(hwnd) = window_hwnd(window) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+    }
+    window.remove_window();
+}
+
 // ----- widgets -----
 
 fn icon_button(
@@ -3272,6 +3299,7 @@ fn window_control_button(
     icon: &'static str,
     area: WindowControlArea,
     close: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -3283,6 +3311,7 @@ fn window_control_button(
         .cursor_pointer()
         .occlude()
         .window_control_area(area)
+        .on_click(on_click)
         .when(close, |el| {
             el.hover(|style| style.bg(rgb(palette().close_hover)))
         })
