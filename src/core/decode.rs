@@ -201,6 +201,16 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
     decode_still_bytes(bytes)
 }
 
+/// Reads only the image header to estimate dimensions without decoding pixels.
+pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 fn decode_animation(bytes: &[u8], format: ImageFormat) -> Result<Option<Animation>> {
     match format {
         ImageFormat::Gif => {

@@ -158,6 +158,9 @@ pub struct LumenApp {
     cache_bytes: usize,
     cache_tick: u64,
     in_flight: HashSet<PathBuf>,
+    preload_in_flight: Option<PathBuf>,
+    preload_skipped: HashSet<PathBuf>,
+    nav_direction: isize,
     open_generation: u64,
     notice: Option<Notice>,
     zoom: ZoomMode,
@@ -237,6 +240,9 @@ impl LumenApp {
             cache_bytes: 0,
             cache_tick: 0,
             in_flight: HashSet::new(),
+            preload_in_flight: None,
+            preload_skipped: HashSet::new(),
+            nav_direction: 1,
             open_generation: 0,
             notice: None,
             zoom: ZoomMode::Fit,
@@ -1005,6 +1011,8 @@ impl LumenApp {
         }
         if old.cache_budget_mb != self.settings.cache_budget_mb {
             self.evict_cache(cx);
+            self.preload_skipped.clear();
+            self.preload_neighbors(cx);
         }
         if old.autoplay_animation != self.settings.autoplay_animation {
             if !self.settings.autoplay_animation {
@@ -1017,6 +1025,7 @@ impl LumenApp {
         if old.preload_neighbors != self.settings.preload_neighbors
             && self.settings.preload_neighbors
         {
+            self.preload_skipped.clear();
             self.preload_neighbors(cx);
         }
         cx.notify();
@@ -1179,6 +1188,9 @@ impl LumenApp {
             return;
         }
         let index = index.min(self.entries.len() - 1);
+        if index != self.index {
+            self.nav_direction = if index > self.index { 1 } else { -1 };
+        }
         let path = self.entries[index].clone();
         self.index = index;
         self.target = Some(path.clone());
@@ -1460,6 +1472,7 @@ impl LumenApp {
             }
             self.evict_cache(cx);
         }
+        self.preload_skipped.clear();
         self.preload_neighbors(cx);
         self.ensure_visible_thumbs(cx);
         cx.notify();
@@ -1560,7 +1573,7 @@ impl LumenApp {
     }
 
     fn preload_neighbors(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.preload_neighbors {
+        if !self.settings.preload_neighbors || self.preload_in_flight.is_some() {
             return;
         }
         let Some(current) = self.displayed.as_ref().map(|d| d.path.clone()) else {
@@ -1570,18 +1583,119 @@ impl LumenApp {
             return;
         };
         let mut candidates = Vec::with_capacity(2);
-        if index > 0 {
-            candidates.push(self.entries[index - 1].clone());
+        if self.nav_direction >= 0 {
+            if index + 1 < self.entries.len() {
+                candidates.push(self.entries[index + 1].clone());
+            }
+            if index > 0 {
+                candidates.push(self.entries[index - 1].clone());
+            }
+        } else {
+            if index > 0 {
+                candidates.push(self.entries[index - 1].clone());
+            }
+            if index + 1 < self.entries.len() {
+                candidates.push(self.entries[index + 1].clone());
+            }
         }
-        if index + 1 < self.entries.len() {
-            candidates.push(self.entries[index + 1].clone());
-        }
+        let budget = self.settings.cache_budget_bytes();
         for path in candidates {
-            if self.cache.contains_key(&path) || self.in_flight.contains(&path) {
+            if self.cache.contains_key(&path)
+                || self.in_flight.contains(&path)
+                || self.preload_skipped.contains(&path)
+            {
                 continue;
             }
-            self.request_decode(path, Priority::Medium, false, cx);
+            self.start_preload(path, budget, cx);
+            break;
         }
+    }
+
+    fn start_preload(&mut self, path: PathBuf, budget: usize, cx: &mut Context<Self>) {
+        if !self.in_flight.insert(path.clone()) {
+            return;
+        }
+        self.preload_in_flight = Some(path.clone());
+        let svg_renderer = cx.svg_renderer();
+        let task_path = path.clone();
+        let loader = cx
+            .background_executor()
+            .spawn_with_priority(Priority::Medium, async move {
+                load_preload_image(&task_path, svg_renderer, budget)
+            });
+        cx.spawn(async move |this, cx| {
+            let result = loader.await;
+            let _ = this.update(cx, |this, cx| this.on_preload_done(path, result, cx));
+        })
+        .detach();
+    }
+
+    fn on_preload_done(
+        &mut self,
+        path: PathBuf,
+        result: Result<Option<LoadedImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight.remove(&path);
+        if self.preload_in_flight.as_deref() == Some(path.as_path()) {
+            self.preload_in_flight = None;
+        }
+        match result {
+            Ok(Some(loaded)) => {
+                let is_target = self.target.as_deref() == Some(path.as_path());
+                let useful = is_target || self.is_neighbor_of_displayed(&path);
+                if useful {
+                    let LoadedImage {
+                        image,
+                        width,
+                        height,
+                        downsampled_from,
+                        format_label,
+                        file_size,
+                    } = loaded;
+                    self.cache_insert(
+                        path.clone(),
+                        image.clone(),
+                        width,
+                        height,
+                        downsampled_from,
+                        format_label.clone(),
+                        file_size,
+                        cx,
+                    );
+                    if is_target {
+                        self.apply_displayed(
+                            path,
+                            image,
+                            width,
+                            height,
+                            downsampled_from,
+                            format_label,
+                            file_size,
+                            cx,
+                        );
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {
+                self.preload_skipped.insert(path.clone());
+                if self.target.as_deref() == Some(path.as_path()) {
+                    self.request_decode(path, Priority::High, true, cx);
+                }
+            }
+        }
+        self.preload_neighbors(cx);
+    }
+
+    fn is_neighbor_of_displayed(&self, path: &Path) -> bool {
+        let Some(current) = self.displayed.as_ref().map(|displayed| &displayed.path) else {
+            return false;
+        };
+        let Some(index) = self.entries.iter().position(|entry| entry == current) else {
+            return false;
+        };
+        (index > 0 && self.entries[index - 1] == path)
+            || (index + 1 < self.entries.len() && self.entries[index + 1] == path)
     }
 
     fn cache_get(&mut self, path: &Path) -> Option<CachedImage> {
@@ -1669,6 +1783,7 @@ impl LumenApp {
         self.thumb_failed.clear();
         self.thumb_queue.clear();
         self.preview = None;
+        self.preload_skipped.clear();
     }
 
     fn thumb_in_range(&self, path: &Path) -> bool {
@@ -3704,6 +3819,23 @@ fn loaded_from_svg(
         format_label,
         file_size,
     })
+}
+
+fn load_preload_image(
+    path: &Path,
+    svg_renderer: SvgRenderer,
+    budget: usize,
+) -> Result<Option<LoadedImage>> {
+    if decode::is_animation_candidate(path) {
+        return Ok(None);
+    }
+    if let Some((width, height)) = decode::probe_dimensions(path) {
+        let estimated_bytes = width as u64 * height as u64 * 4;
+        if estimated_bytes > (budget / 2).max(1) as u64 {
+            return Ok(None);
+        }
+    }
+    load_image(path, svg_renderer).map(Some)
 }
 
 fn load_still_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
