@@ -246,6 +246,8 @@ pub struct LumenApp {
     borderless_chrome: Option<(isize, isize)>,
     sticker_drag: Option<Point<Pixels>>,
     borderless_pinned: bool,
+    sticker_pending_bounds: Option<Bounds<Pixels>>,
+    sticker_resize_scheduled: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_failed: HashSet<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
@@ -326,6 +328,8 @@ impl LumenApp {
             borderless_chrome: None,
             sticker_drag: None,
             borderless_pinned: true,
+            sticker_pending_bounds: None,
+            sticker_resize_scheduled: false,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_queue: VecDeque::new(),
@@ -572,6 +576,7 @@ impl LumenApp {
         self.drag = None;
         self.sticker_drag = None;
         self.slider_drag = false;
+        self.sticker_pending_bounds = None;
         if borderless {
             self.preview = None;
             self.borderless_pinned = true;
@@ -691,14 +696,48 @@ impl LumenApp {
     }
 
     fn apply_sticker_bounds(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         bounds: Bounds<Pixels>,
     ) {
+        self.sticker_pending_bounds = None;
         if set_window_client_bounds(window, bounds) {
             window.bounds_changed(cx);
         }
+    }
+
+    fn queue_sticker_bounds(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        bounds: Bounds<Pixels>,
+    ) {
+        self.sticker_pending_bounds = Some(bounds);
+        if !self.sticker_resize_scheduled {
+            self.sticker_resize_scheduled = true;
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let bounds = weak
+                    .update(cx, |this, _cx| {
+                        this.sticker_resize_scheduled = false;
+                        if this.borderless {
+                            this.sticker_pending_bounds.take()
+                        } else {
+                            this.sticker_pending_bounds = None;
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(bounds) = bounds
+                    && set_window_client_bounds(window, bounds)
+                {
+                    window.bounds_changed(cx);
+                }
+            });
+        }
+        cx.notify();
     }
 
     fn sticker_scale_bounds(
@@ -799,7 +838,7 @@ impl LumenApp {
         let bounds = self.sticker_scale_bounds(window, image, scale, anchor);
         self.zoom = ZoomMode::Fixed(scale);
         self.pan = PointF::default();
-        self.apply_sticker_bounds(window, cx, bounds);
+        self.queue_sticker_bounds(window, cx, bounds);
         true
     }
 
@@ -1486,8 +1525,7 @@ impl LumenApp {
             .as_ref()
             .is_some_and(|displayed| displayed.path == path);
         self.preview = None;
-        if same {
-            let new_frame_count = image.frame_count().max(1);
+        if same {            let new_frame_count = image.frame_count().max(1);
             let upgrade = self
                 .displayed
                 .as_ref()
@@ -1520,6 +1558,7 @@ impl LumenApp {
                 file_size,
             });
             self.tile_cache.borrow_mut().entries.clear();
+            self.sticker_pending_bounds = None;
             let default_zoom = if self.borderless {
                 DefaultZoom::Fit
             } else {
