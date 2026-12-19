@@ -4,6 +4,86 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "tif", "tiff", "svg", "webm",
 ];
 
+pub struct FormatInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub extensions: &'static [&'static str],
+}
+
+pub struct FormatCategory {
+    pub label: &'static str,
+    pub formats: &'static [FormatInfo],
+}
+
+pub const FORMAT_CATEGORIES: &[FormatCategory] = &[
+    FormatCategory {
+        label: "位图图像",
+        formats: &[
+            FormatInfo {
+                id: "jpeg",
+                label: "JPEG",
+                extensions: &["jpg", "jpeg"],
+            },
+            FormatInfo {
+                id: "png",
+                label: "PNG",
+                extensions: &["png"],
+            },
+            FormatInfo {
+                id: "webp",
+                label: "WebP",
+                extensions: &["webp"],
+            },
+            FormatInfo {
+                id: "gif",
+                label: "GIF",
+                extensions: &["gif"],
+            },
+            FormatInfo {
+                id: "bmp",
+                label: "BMP",
+                extensions: &["bmp"],
+            },
+            FormatInfo {
+                id: "ico",
+                label: "ICO",
+                extensions: &["ico"],
+            },
+            FormatInfo {
+                id: "tiff",
+                label: "TIFF",
+                extensions: &["tif", "tiff"],
+            },
+        ],
+    },
+    FormatCategory {
+        label: "矢量图形",
+        formats: &[FormatInfo {
+            id: "svg",
+            label: "SVG",
+            extensions: &["svg"],
+        }],
+    },
+    FormatCategory {
+        label: "视频与动画",
+        formats: &[FormatInfo {
+            id: "webm",
+            label: "WebM",
+            extensions: &["webm"],
+        }],
+    },
+];
+
+pub fn all_formats() -> impl Iterator<Item = &'static FormatInfo> {
+    FORMAT_CATEGORIES
+        .iter()
+        .flat_map(|category| category.formats.iter())
+}
+
+pub fn format_by_id(id: &str) -> Option<&'static FormatInfo> {
+    all_formats().find(|format| format.id == id)
+}
+
 pub fn is_supported_path(path: &Path) -> bool {
     extension(path).is_some_and(|ext| SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
 }
@@ -45,5 +125,32 @@ mod tests {
     fn detects_svg_only_by_extension() {
         assert!(is_svg(Path::new("icon.SVG")));
         assert!(!is_svg(Path::new("icon.png")));
+    }
+
+    #[test]
+    fn format_catalog_matches_supported_extensions() {
+        use std::collections::BTreeSet;
+
+        let catalog: BTreeSet<&str> = all_formats()
+            .flat_map(|format| format.extensions.iter().copied())
+            .collect();
+        let supported: BTreeSet<&str> = SUPPORTED_EXTENSIONS.iter().copied().collect();
+        assert_eq!(catalog, supported);
+    }
+
+    #[test]
+    fn format_catalog_ids_and_extensions_are_unique() {
+        use std::collections::BTreeSet;
+
+        let mut ids = BTreeSet::new();
+        let mut extensions = BTreeSet::new();
+        for format in all_formats() {
+            assert!(ids.insert(format.id));
+            assert!(!format.extensions.is_empty());
+            for ext in format.extensions {
+                assert!(extensions.insert(*ext));
+                assert!(format_by_id(format.id).is_some());
+            }
+        }
     }
 }

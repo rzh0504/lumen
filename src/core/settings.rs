@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::core::formats;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanvasColor {
@@ -42,6 +44,7 @@ pub struct Settings {
     pub autoplay_animation: bool,
     pub cache_budget_mb: u32,
     pub window_bounds: Option<StoredWindowBounds>,
+    pub association_formats: Option<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             autoplay_animation: true,
             cache_budget_mb: 256,
             window_bounds: None,
+            association_formats: None,
         }
     }
 }
@@ -80,6 +84,63 @@ impl Settings {
                 self.window_bounds = None;
             }
         }
+        if let Some(ids) = self.association_formats.take() {
+            let mut normalized = Vec::new();
+            for id in ids {
+                let id = id.trim().to_ascii_lowercase();
+                if formats::format_by_id(&id).is_some() && !normalized.contains(&id) {
+                    normalized.push(id);
+                }
+            }
+            self.association_formats = if normalized.len() == formats::all_formats().count() {
+                None
+            } else {
+                Some(normalized)
+            };
+        }
+    }
+
+    pub fn selected_association_ids(&self) -> Vec<String> {
+        let all = formats::all_formats();
+        match &self.association_formats {
+            None => all.map(|format| format.id.to_string()).collect(),
+            Some(ids) => all
+                .filter(|format| ids.iter().any(|id| id == format.id))
+                .map(|format| format.id.to_string())
+                .collect(),
+        }
+    }
+
+    pub fn association_selected(&self, id: &str) -> bool {
+        match &self.association_formats {
+            None => formats::format_by_id(id).is_some(),
+            Some(ids) => ids.iter().any(|selected| selected == id),
+        }
+    }
+
+    pub fn toggle_association_format(&mut self, id: &str) {
+        let Some(format) = formats::format_by_id(id) else {
+            return;
+        };
+        let was_selected = self.association_selected(format.id);
+        let mut selected: Vec<String> = self.selected_association_ids();
+        if was_selected {
+            selected.retain(|current| current != format.id);
+        } else {
+            selected.push(format.id.to_string());
+        }
+        let all_selected = formats::all_formats().all(|item| {
+            selected.iter().any(|current| current == item.id)
+        });
+        self.association_formats = if all_selected {
+            None
+        } else {
+            Some(selected)
+        };
+    }
+
+    pub fn set_all_association_formats(&mut self, selected: bool) {
+        self.association_formats = if selected { None } else { Some(Vec::new()) };
     }
 
     pub fn cache_budget_bytes(&self) -> usize {
@@ -193,5 +254,32 @@ mod tests {
         };
         settings.normalize();
         assert!(settings.window_bounds.is_none());
+    }
+
+    #[test]
+    fn association_formats_default_to_all_and_normalize() {
+        let mut settings = Settings::default();
+        assert!(settings.association_formats.is_none());
+        assert_eq!(
+            settings.selected_association_ids().len(),
+            formats::all_formats().count()
+        );
+        assert!(settings.association_selected("png"));
+
+        settings.association_formats =
+            Some(vec![" PNG ".into(), "bogus".into(), "png".into(), "svg".into()]);
+        settings.normalize();
+        assert_eq!(
+            settings.association_formats,
+            Some(vec!["png".into(), "svg".into()])
+        );
+        assert!(!settings.association_selected("jpeg"));
+
+        settings.toggle_association_format("jpeg");
+        assert!(settings.association_selected("jpeg"));
+        settings.set_all_association_formats(false);
+        assert!(settings.selected_association_ids().is_empty());
+        settings.set_all_association_formats(true);
+        assert!(settings.association_formats.is_none());
     }
 }

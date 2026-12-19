@@ -3,6 +3,7 @@ use gpui::{
     rgb, svg,
 };
 use lumen::core::settings::{CanvasColor, DefaultZoom};
+use lumen::core::formats;
 
 use super::{LumenApp, SettingsSection, format_bytes};
 use crate::assets::*;
@@ -24,7 +25,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         SettingsSection::General => appearance_section(app, cx),
         SettingsSection::Browsing => browsing_section(app, cx),
         SettingsSection::Performance => performance_section(app, cx),
-        SettingsSection::Associations => associations_section(cx),
+        SettingsSection::Associations => associations_section(app, cx),
         SettingsSection::About => about_section(),
     };
     div()
@@ -36,16 +37,14 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             div()
                 .id("settings-scroll")
                 .flex_1()
+                .min_w(px(0.))
                 .h_full()
                 .overflow_y_scroll()
-                .child(
-                    div()
-                        .w(px(760.))
-                        .pl(px(48.))
-                        .pr(px(32.))
-                        .py(px(30.))
-                        .child(content),
-                ),
+                .flex()
+                .flex_col()
+                .pl(px(48.))
+                .pr(px(32.))
+                .child(div().py(px(30.)).child(content)),
         )
 }
 
@@ -426,37 +425,163 @@ fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         )]))
 }
 
-fn associations_section(cx: &mut Context<LumenApp>) -> Div {
+fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     let exe_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知".into());
+    let selected_ids = app.settings.selected_association_ids();
+    let selected_count = selected_ids.len();
+    let total_count = formats::all_formats().count();
+
+    let select_header = div()
+        .pt(px(22.))
+        .pb(px(8.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette().text_secondary))
+                .child("文件类型"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().text_muted))
+                        .child(format!("已选 {selected_count} / {total_count}")),
+                )
+                .child(text_button(
+                    "assoc-select-all",
+                    "全选",
+                    click(cx, |this, cx| {
+                        this.mutate_settings(cx, |settings| {
+                            settings.set_all_association_formats(true);
+                        });
+                    }),
+                ))
+                .child(text_button(
+                    "assoc-select-none",
+                    "全不选",
+                    click(cx, |this, cx| {
+                        this.mutate_settings(cx, |settings| {
+                            settings.set_all_association_formats(false);
+                        });
+                    }),
+                )),
+        );
+
+    let mut categories = div().flex().flex_col();
+    for category in formats::FORMAT_CATEGORIES {
+        let items: Vec<Stateful<Div>> = category
+            .formats
+            .iter()
+            .map(|format| {
+                let id = format.id;
+                format_option(
+                    id,
+                    format.label,
+                    format.extensions,
+                    selected_ids.iter().any(|selected| selected.as_str() == id),
+                    click(cx, move |this, cx| {
+                        this.mutate_settings(cx, |settings| {
+                            settings.toggle_association_format(id);
+                        });
+                    }),
+                )
+            })
+            .collect();
+        categories = categories
+            .child(
+                div()
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().text_muted))
+                    .child(category.label),
+            )
+            .child(
+                card().p(px(12.)).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .children(items),
+                ),
+            );
+    }
+
     div()
         .flex()
         .flex_col()
         .child(page_header("文件关联", "资源管理器「打开方式」集成"))
         .child(section_label("注册"))
-        .child(group(vec![row(
-            "注册到「打开方式」",
-            "写入当前用户注册表（HKCU\\Software\\Classes），不会修改系统默认打开程序；支持 JPEG、PNG、WebP、GIF、BMP、ICO、TIFF、SVG、WebM",
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(button(
-                    "assoc-register",
-                    "注册",
-                    None,
-                    ButtonKind::Primary,
-                    click(cx, |this, cx| this.register_associations(cx)),
-                ))
-                .child(button(
-                    "assoc-unregister",
-                    "取消注册",
-                    None,
-                    ButtonKind::Secondary,
-                    click(cx, |this, cx| this.unregister_associations(cx)),
-                )),
-        )]))
+        .child(
+            card()
+                .px(px(16.))
+                .py(px(14.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette().text))
+                        .child("注册到「打开方式」"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().text_muted))
+                        .child(
+                            "仅写入所选格式到当前用户注册表（HKCU\\Software\\Classes），不会修改系统默认打开程序",
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().text_muted))
+                        .child(
+                            "Windows 10/11 已固定默认应用时，注册后需点「设为默认…」或右键「打开方式」选择 Lumen 并勾选始终使用",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .pt(px(6.))
+                        .child(button(
+                            "assoc-register",
+                            "注册",
+                            None,
+                            ButtonKind::Primary,
+                            click(cx, |this, cx| this.register_associations(cx)),
+                        ))
+                        .child(button(
+                            "assoc-unregister",
+                            "取消注册",
+                            None,
+                            ButtonKind::Secondary,
+                            click(cx, |this, cx| this.unregister_associations(cx)),
+                        ))
+                        .child(button(
+                            "assoc-default-apps",
+                            "设为默认…",
+                            None,
+                            ButtonKind::Secondary,
+                            click(cx, |this, cx| this.open_default_apps(cx)),
+                        )),
+                ),
+        )
+        .child(select_header)
+        .child(categories)
         .child(section_label("程序位置"))
         .child(group(vec![row("Lumen 可执行文件", exe_path, div())]))
 }
@@ -575,6 +700,7 @@ fn row(
                 .flex_col()
                 .gap(px(3.))
                 .flex_1()
+                .min_w(px(0.))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -692,6 +818,99 @@ fn segmented(id_prefix: &'static str, options: Vec<(&'static str, bool, ClickHan
                         .on_click(on_click)
                         .child(label)
                 }),
+        )
+}
+
+fn text_button(id: &'static str, label: &'static str, on_click: ClickHandler) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgb(palette().text_secondary))
+        .hover(|style| style.bg(rgb(palette().item_hover)).text_color(rgb(palette().text)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn format_option(
+    id: &'static str,
+    label: &'static str,
+    extensions: &'static [&'static str],
+    selected: bool,
+    on_click: ClickHandler,
+) -> Stateful<Div> {
+    let ext_text = extensions
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if selected {
+            palette().accent
+        } else {
+            palette().border
+        }))
+        .bg(rgb(if selected {
+            palette().control_bg
+        } else {
+            palette().surface
+        }))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(palette().item_hover)))
+        .on_click(on_click)
+        .child(
+            div()
+                .size(px(16.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette().accent
+                } else {
+                    palette().border_strong
+                }))
+                .bg(rgb(if selected {
+                    palette().accent
+                } else {
+                    palette().control_bg
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |el| {
+                    el.child(
+                        svg()
+                            .path(ICON_CHECK)
+                            .size(px(11.))
+                            .text_color(rgb(palette().accent_text)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette().text))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(palette().text_muted))
+                .child(ext_text),
         )
 }
 

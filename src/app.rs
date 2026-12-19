@@ -1554,9 +1554,30 @@ impl LumenApp {
     }
 
     fn register_associations(&mut self, cx: &mut Context<Self>) {
-        match crate::associations::register() {
-            Ok(()) => self.set_info_notice("已注册到资源管理器「打开方式」".into(), cx),
+        let selected = self.settings.selected_association_ids();
+        let extensions: Vec<&'static str> = formats::all_formats()
+            .filter(|format| selected.iter().any(|id| id == format.id))
+            .flat_map(|format| format.extensions.iter().copied())
+            .collect();
+        if extensions.is_empty() {
+            self.set_error_notice("请先选择至少一种文件格式".into(), cx);
+            return;
+        }
+        match crate::associations::register(&extensions) {
+            Ok(()) => self.set_info_notice(
+                format!(
+                    "已注册 {} 种格式；如默认应用未切换，请点「设为默认…」或右键选择 Lumen",
+                    selected.len()
+                ),
+                cx,
+            ),
             Err(err) => self.set_error_notice(format!("注册文件关联失败：{err:#}"), cx),
+        }
+    }
+
+    fn open_default_apps(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = crate::associations::open_default_apps_settings() {
+            self.set_error_notice(format!("打开默认应用设置失败：{err:#}"), cx);
         }
     }
 
@@ -2441,11 +2462,26 @@ impl LumenApp {
                     .text_color(rgb(palette().text_muted)),
             );
 
-        let fit_button = icon_button(
-            "bb-fit",
-            ICON_FIT,
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.fit_view(cx)),
-        );
+        let fit_active = matches!(self.zoom, ZoomMode::Fit);
+        let fit_button = div()
+            .id("bb-fit")
+            .h(px(28.))
+            .px(px(9.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .occlude()
+            .text_size(px(12.))
+            .text_color(rgb(if fit_active {
+                palette().accent
+            } else {
+                palette().text_secondary
+            }))
+            .hover(|style| style.bg(rgb(palette().surface_hover)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.fit_view(cx)))
+            .child("适应");
         let fullscreen_button = icon_button(
             "bb-fullscreen",
             ICON_FULLSCREEN,
