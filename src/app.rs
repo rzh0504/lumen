@@ -12,10 +12,10 @@ use anyhow::{Context as _, Result, anyhow};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, Edges,
     ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Stateful, SvgRenderer, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowHandle, actions, canvas, div, point, prelude::*, px, quad, rgb,
-    size, svg, transparent_black,
+    MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Priority, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, actions, canvas, div, point, prelude::*, px,
+    quad, rgb, size, svg, transparent_black,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::settings::{DefaultZoom, Settings, StoredWindowBounds};
@@ -170,9 +170,8 @@ pub struct LumenApp {
     borderless_hide_running: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_failed: HashSet<PathBuf>,
-    thumb_requested: HashSet<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
-    thumbs_in_flight: usize,
+    thumb_in_flight: Vec<(u64, PathBuf)>,
     thumbs_generation: u64,
     thumb_cache_dir: PathBuf,
 }
@@ -242,9 +241,8 @@ impl LumenApp {
             borderless_hide_running: false,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
-            thumb_requested: HashSet::new(),
             thumb_queue: VecDeque::new(),
-            thumbs_in_flight: 0,
+            thumb_in_flight: Vec::new(),
             thumbs_generation: 0,
             thumb_cache_dir: thumbs::default_cache_dir(),
         };
@@ -1110,7 +1108,7 @@ impl LumenApp {
                 cx,
             );
         } else {
-            self.request_decode(path, cx);
+            self.request_decode(path, Priority::High, cx);
         }
         cx.notify();
     }
@@ -1152,16 +1150,18 @@ impl LumenApp {
 
     // ----- image decoding -----
 
-    fn request_decode(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn request_decode(&mut self, path: PathBuf, priority: Priority, cx: &mut Context<Self>) {
         if !self.in_flight.insert(path.clone()) {
             return;
         }
         let svg_renderer = cx.svg_renderer();
         let task_path = path.clone();
-        let loader = cx.background_executor().spawn(async move {
-            let result = load_image(&task_path, svg_renderer);
-            (task_path, result)
-        });
+        let loader = cx
+            .background_executor()
+            .spawn_with_priority(priority, async move {
+                let result = load_image(&task_path, svg_renderer);
+                (task_path, result)
+            });
         cx.spawn(async move |this, cx| {
             let (path, result) = loader.await;
             let _ = this.update(cx, |this, cx| this.on_decoded(path, result, cx));
@@ -1367,7 +1367,7 @@ impl LumenApp {
             if self.cache.contains_key(&path) || self.in_flight.contains(&path) {
                 continue;
             }
-            self.request_decode(path, cx);
+            self.request_decode(path, Priority::Medium, cx);
         }
     }
 
@@ -1422,21 +1422,26 @@ impl LumenApp {
     }
 
     fn evict_cache(&mut self, cx: &mut Context<Self>) {
+        let budget = self.settings.cache_budget_bytes();
+        if self.cache_bytes <= budget {
+            return;
+        }
         let pinned = self
             .displayed
             .as_ref()
             .map(|displayed| displayed.path.clone());
-        while self.cache_bytes > self.settings.cache_budget_bytes() {
-            let victim = self
-                .cache
-                .iter()
-                .filter(|(path, _)| pinned.as_ref() != Some(*path))
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone());
-            let Some(victim) = victim else {
+        let mut victims: Vec<(u64, PathBuf)> = self
+            .cache
+            .iter()
+            .filter(|(path, _)| pinned.as_ref() != Some(*path))
+            .map(|(path, entry)| (entry.last_used, path.clone()))
+            .collect();
+        victims.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, path) in victims {
+            if self.cache_bytes <= budget {
                 break;
-            };
-            if let Some(entry) = self.cache.remove(&victim) {
+            }
+            if let Some(entry) = self.cache.remove(&path) {
                 self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
                 cx.drop_image(entry.image, None);
             }
@@ -1449,8 +1454,14 @@ impl LumenApp {
         self.thumbs_generation += 1;
         self.thumbs.clear();
         self.thumb_failed.clear();
-        self.thumb_requested.clear();
         self.thumb_queue.clear();
+    }
+
+    fn thumb_in_range(&self, path: &Path) -> bool {
+        let range = self.filmstrip_range();
+        self.entries
+            .get(range)
+            .is_some_and(|slice| slice.iter().any(|entry| entry == path))
     }
 
     fn filmstrip_count(&self) -> usize {
@@ -1479,18 +1490,26 @@ impl LumenApp {
 
     fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
         let range = self.filmstrip_range();
+        self.thumb_queue.clear();
         if range.is_empty() {
             return;
         }
+        let padding = range.len().min(16);
+        let keep_start = range.start.saturating_sub(padding);
+        let keep_end = (range.end + padding).min(self.entries.len());
+        let keep: HashSet<PathBuf> = self.entries[keep_start..keep_end].iter().cloned().collect();
+        self.thumbs.retain(|path, _| keep.contains(path));
+        self.thumb_failed.retain(|path| keep.contains(path));
+
         let center = self.index;
         let mut order: Vec<usize> = range.collect();
         order.sort_by_key(|&i| (i as isize - center as isize).unsigned_abs());
         for i in order {
             let path = self.entries[i].clone();
-            if self.thumbs.contains_key(&path)
-                || self.thumb_failed.contains(&path)
-                || !self.thumb_requested.insert(path.clone())
-            {
+            if self.thumbs.contains_key(&path) || self.thumb_failed.contains(&path) {
+                continue;
+            }
+            if self.thumb_in_flight.iter().any(|(_, active)| active == &path) {
                 continue;
             }
             self.thumb_queue.push_back(path);
@@ -1499,19 +1518,27 @@ impl LumenApp {
     }
 
     fn pump_thumb_queue(&mut self, cx: &mut Context<Self>) {
-        while self.thumbs_in_flight < THUMB_WORKERS {
+        while self.thumb_in_flight.len() < THUMB_WORKERS {
             let Some(path) = self.thumb_queue.pop_front() else {
                 break;
             };
-            self.thumbs_in_flight += 1;
+            if self.thumbs.contains_key(&path)
+                || self.thumb_failed.contains(&path)
+                || self.thumb_in_flight.iter().any(|(_, active)| active == &path)
+            {
+                continue;
+            }
             let generation = self.thumbs_generation;
+            self.thumb_in_flight.push((generation, path.clone()));
             let svg_renderer = cx.svg_renderer();
             let cache_dir = self.thumb_cache_dir.clone();
             let task_path = path.clone();
-            let loader = cx.background_executor().spawn(async move {
-                let result = load_thumbnail(&task_path, svg_renderer, &cache_dir);
-                (task_path, result)
-            });
+            let loader = cx
+                .background_executor()
+                .spawn_with_priority(Priority::Low, async move {
+                    let result = load_thumbnail(&task_path, svg_renderer, &cache_dir);
+                    (task_path, result)
+                });
             cx.spawn(async move |this, cx| {
                 let (path, result) = loader.await;
                 let _ = this.update(cx, |this, cx| {
@@ -1529,13 +1556,26 @@ impl LumenApp {
         result: Result<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
-        self.thumbs_in_flight = self.thumbs_in_flight.saturating_sub(1);
-        if generation == self.thumbs_generation {
-            self.thumb_requested.remove(&path);
+        if let Some(pos) = self
+            .thumb_in_flight
+            .iter()
+            .position(|(active_generation, active)| {
+                *active_generation == generation && active == &path
+            })
+        {
+            self.thumb_in_flight.remove(pos);
+        }
+        if generation != self.thumbs_generation {
+            self.ensure_visible_thumbs(cx);
+            return;
+        }
+        if self.thumb_in_range(&path) {
             match result {
                 Ok(image) => {
                     self.thumbs.insert(path, image);
-                    cx.notify();
+                    if self.filmstrip_visible {
+                        cx.notify();
+                    }
                 }
                 Err(_) => {
                     self.thumb_failed.insert(path);
