@@ -376,6 +376,7 @@ impl LumenApp {
             .displayed
             .as_ref()
             .map(|displayed| displayed.path.clone());
+        self.sync_animation(cx);
         self.set_error_notice(message, cx);
     }
 
@@ -1065,6 +1066,7 @@ impl LumenApp {
         let generation = self.open_generation;
         self.target = Some(path.clone());
         self.notice = None;
+        self.sync_animation(cx);
         let scan_dir = dir.clone();
         let task = cx
             .background_executor()
@@ -1151,6 +1153,7 @@ impl LumenApp {
         self.target = Some(path.clone());
         self.notice = None;
         self.zoom_menu_open = false;
+        self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
         if let Some(cached) = self.cache_get(&path) {
             self.apply_displayed(
@@ -1164,7 +1167,7 @@ impl LumenApp {
                 cx,
             );
         } else {
-            self.request_decode(path, Priority::High, cx);
+            self.request_decode(path, Priority::High, true, cx);
         }
         cx.notify();
     }
@@ -1206,23 +1209,87 @@ impl LumenApp {
 
     // ----- image decoding -----
 
-    fn request_decode(&mut self, path: PathBuf, priority: Priority, cx: &mut Context<Self>) {
+    fn request_decode(
+        &mut self,
+        path: PathBuf,
+        priority: Priority,
+        stage_animation: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.in_flight.insert(path.clone()) {
             return;
         }
+        let staged = stage_animation && decode::is_animation_candidate(&path);
         let svg_renderer = cx.svg_renderer();
-        let task_path = path.clone();
-        let loader = cx
-            .background_executor()
-            .spawn_with_priority(priority, async move {
-                let result = load_image(&task_path, svg_renderer);
-                (task_path, result)
-            });
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (path, result) = loader.await;
+            if staged {
+                let still_path = path.clone();
+                let still_svg = svg_renderer.clone();
+                let still_task = executor.spawn_with_priority(Priority::High, async move {
+                    load_still_image(&still_path, still_svg)
+                });
+                let still = still_task.await;
+                let updated = this.update(cx, |this, cx| {
+                    if let Ok(loaded) = still {
+                        this.on_still_decoded(path.clone(), loaded, cx);
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let full_path = path.clone();
+            let full_svg = svg_renderer;
+            let full_task = executor.spawn_with_priority(priority, async move {
+                load_image(&full_path, full_svg)
+            });
+            let result = full_task.await;
             let _ = this.update(cx, |this, cx| this.on_decoded(path, result, cx));
         })
         .detach();
+    }
+
+    fn on_still_decoded(&mut self, path: PathBuf, loaded: LoadedImage, cx: &mut Context<Self>) {
+        if self.cache.contains_key(&path)
+            || self
+                .displayed
+                .as_ref()
+                .is_some_and(|displayed| displayed.path == path && displayed.image.frame_count() > 1)
+        {
+            return;
+        }
+        let is_target = self.target.as_deref() == Some(path.as_path());
+        let LoadedImage {
+            image,
+            width,
+            height,
+            downsampled_from,
+            format_label,
+            file_size,
+        } = loaded;
+        self.cache_insert(
+            path.clone(),
+            image.clone(),
+            width,
+            height,
+            downsampled_from,
+            format_label.clone(),
+            file_size,
+            cx,
+        );
+        if is_target {
+            self.apply_displayed(
+                path,
+                image,
+                width,
+                height,
+                downsampled_from,
+                format_label,
+                file_size,
+                cx,
+            );
+        }
     }
 
     fn on_decoded(&mut self, path: PathBuf, result: Result<LoadedImage>, cx: &mut Context<Self>) {
@@ -1295,7 +1362,26 @@ impl LumenApp {
             .displayed
             .as_ref()
             .is_some_and(|displayed| displayed.path == path);
-        if !same {
+        if same {
+            let upgrade = self
+                .displayed
+                .as_ref()
+                .is_some_and(|displayed| displayed.image.frame_count() <= 1 && image.frame_count() > 1);
+            if upgrade {
+                if let Some(displayed) = self.displayed.as_mut() {
+                    displayed.image = image;
+                    displayed.width = width;
+                    displayed.height = height;
+                    displayed.downsampled_from = downsampled_from;
+                    displayed.format_label = format_label;
+                    displayed.file_size = file_size;
+                }
+                self.anim_frame = 0;
+                self.anim_generation += 1;
+                self.anim_running = false;
+                self.sync_animation(cx);
+            }
+        } else {
             self.displayed = Some(Displayed {
                 path,
                 image,
@@ -1349,7 +1435,11 @@ impl LumenApp {
             .as_ref()
             .map(|displayed| displayed.image.frame_count())
             .unwrap_or(0);
+        let target_matches = self.displayed.as_ref().is_some_and(|displayed| {
+            self.target.as_deref() == Some(displayed.path.as_path())
+        });
         let should_run = frame_count > 1
+            && target_matches
             && self.settings.autoplay_animation
             && !self.settings_open
             && self.window_active
@@ -1454,7 +1544,7 @@ impl LumenApp {
             if self.cache.contains_key(&path) || self.in_flight.contains(&path) {
                 continue;
             }
-            self.request_decode(path, Priority::Medium, cx);
+            self.request_decode(path, Priority::Medium, false, cx);
         }
     }
 
@@ -3464,25 +3554,76 @@ struct LoadedImage {
     file_size: u64,
 }
 
+fn loaded_from_raster(
+    raster: RasterImage,
+    format_label: String,
+    file_size: u64,
+) -> Result<LoadedImage> {
+    let downsampled_from = raster.downsampled_from;
+    let width = raster.width;
+    let height = raster.height;
+    Ok(LoadedImage {
+        image: raster_to_render_image(raster)?,
+        width,
+        height,
+        downsampled_from,
+        format_label,
+        file_size,
+    })
+}
+
+fn loaded_from_svg(
+    bytes: &[u8],
+    svg_renderer: &SvgRenderer,
+    format_label: String,
+    file_size: u64,
+) -> Result<LoadedImage> {
+    let parsed = svg_renderer.parse_svg(bytes)?;
+    let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
+    let image_size = image.size(0);
+    let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
+    let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
+        SVG_MIN_LONG_SIDE as f32 / longest as f32
+    } else if longest > SVG_MAX_LONG_SIDE {
+        SVG_MAX_LONG_SIDE as f32 / longest as f32
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() > f32::EPSILON {
+        image = svg_renderer.render_parsed(&parsed, scale)?;
+    }
+    let image_size = image.size(0);
+    Ok(LoadedImage {
+        image,
+        width: image_size.width.0.max(0) as u32,
+        height: image_size.height.0.max(0) as u32,
+        downsampled_from: None,
+        format_label,
+        file_size,
+    })
+}
+
+fn load_still_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+    let file_size = metadata.len();
+    let format_label = format_label(path);
+    match decode::decode_still_file(path)? {
+        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
+        DecodedFile::Svg(bytes) => {
+            loaded_from_svg(&bytes, &svg_renderer, format_label, file_size)
+        }
+        DecodedFile::Animation(_) => anyhow::bail!("首帧解码不应返回动画"),
+    }
+}
+
 fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
     let metadata =
         std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
     let file_size = metadata.len();
     let format_label = format_label(path);
     match decode::decode_file(path)? {
-        DecodedFile::Raster(raster) => {
-            let downsampled_from = raster.downsampled_from;
-            let width = raster.width;
-            let height = raster.height;
-            Ok(LoadedImage {
-                image: raster_to_render_image(raster)?,
-                width,
-                height,
-                downsampled_from,
-                format_label,
-                file_size,
-            })
-        }
+        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
         DecodedFile::Animation(animation) => {
             let first = animation.frames.first().context("动画没有帧")?;
             let width = first.image.width;
@@ -3512,29 +3653,7 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
             })
         }
         DecodedFile::Svg(bytes) => {
-            let parsed = svg_renderer.parse_svg(&bytes)?;
-            let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
-            let image_size = image.size(0);
-            let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
-            let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
-                SVG_MIN_LONG_SIDE as f32 / longest as f32
-            } else if longest > SVG_MAX_LONG_SIDE {
-                SVG_MAX_LONG_SIDE as f32 / longest as f32
-            } else {
-                1.0
-            };
-            if (scale - 1.0).abs() > f32::EPSILON {
-                image = svg_renderer.render_parsed(&parsed, scale)?;
-            }
-            let image_size = image.size(0);
-            Ok(LoadedImage {
-                image,
-                width: image_size.width.0.max(0) as u32,
-                height: image_size.height.0.max(0) as u32,
-                downsampled_from: None,
-                format_label,
-                file_size,
-            })
+            loaded_from_svg(&bytes, &svg_renderer, format_label, file_size)
         }
     }
 }

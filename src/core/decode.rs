@@ -71,6 +71,73 @@ pub fn decode_still_file_fit(
     decode_still_bytes_fit(&bytes, max_width, max_height).map(DecodedFile::Raster)
 }
 
+/// Whether the file may contain multiple frames worth decoding after showing
+/// the first frame (GIF/WebM always, WebP/PNG by header flags).
+pub fn is_animation_candidate(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webm") {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("webp") {
+        return is_animated_webp(path);
+    }
+    if ext.eq_ignore_ascii_case("png") {
+        return is_apng(path);
+    }
+    false
+}
+
+fn is_animated_webp(path: &Path) -> bool {
+    use std::io::Read;
+
+    let mut header = [0u8; 30];
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    &header[0..4] == b"RIFF"
+        && &header[8..12] == b"WEBP"
+        && &header[12..16] == b"VP8X"
+        && header[20] & 0x02 != 0
+}
+
+fn is_apng(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut signature = [0u8; 8];
+    if file.read_exact(&mut signature).is_err() || signature != *b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    for _ in 0..64 {
+        let mut chunk = [0u8; 8];
+        if file.read_exact(&mut chunk).is_err() {
+            return false;
+        }
+        let length = u32::from_be_bytes(chunk[0..4].try_into().unwrap()) as i64;
+        let kind = &chunk[4..8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        if file
+            .seek(SeekFrom::Current(length.saturating_add(4)))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    false
+}
+
 fn decode_file_inner(path: &Path, allow_animation: bool) -> Result<DecodedFile> {
     if formats::is_webm(path) {
         return decode_webm_file(path, allow_animation);
@@ -687,5 +754,64 @@ mod tests {
         assert!((11000..=12000).contains(&w));
         assert!((w as f64 / h as f64 - 2.0).abs() < 0.01);
         assert_eq!(fit_pixel_budget(100, 100, 64 * 1024 * 1024), (100, 100));
+    }
+
+    #[test]
+    fn detects_animation_candidates_from_headers() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-anim-candidate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut webp = [0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        webp[20] = 0x02;
+        let animated_webp = root.join("anim.webp");
+        fs::write(&animated_webp, webp).unwrap();
+        webp[20] = 0;
+        let still_webp = root.join("still.webp");
+        fs::write(&still_webp, webp).unwrap();
+
+        let mut apng = Vec::new();
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        apng.extend_from_slice(&13u32.to_be_bytes());
+        apng.extend_from_slice(b"IHDR");
+        apng.extend_from_slice(&[0u8; 13]);
+        apng.extend_from_slice(&[0u8; 4]);
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        let apng_path = root.join("anim.png");
+        fs::write(&apng_path, apng).unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        let png_path = root.join("still.png");
+        fs::write(&png_path, png).unwrap();
+
+        let gif = root.join("x.gif");
+        fs::write(&gif, b"GIF89a").unwrap();
+        let webm = root.join("x.webm");
+        fs::write(&webm, b"").unwrap();
+        let jpg = root.join("x.jpg");
+        fs::write(&jpg, b"x").unwrap();
+
+        assert!(is_animation_candidate(&animated_webp));
+        assert!(!is_animation_candidate(&still_webp));
+        assert!(is_animation_candidate(&apng_path));
+        assert!(!is_animation_candidate(&png_path));
+        assert!(is_animation_candidate(&gif));
+        assert!(is_animation_candidate(&webm));
+        assert!(!is_animation_candidate(&jpg));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
