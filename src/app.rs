@@ -6,15 +6,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, Edges,
     ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Stateful, SvgRenderer, Window, WindowControlArea, actions, canvas, div, point,
-    prelude::*, px, quad, rgb, size, svg,
+    ScrollEvent, Stateful, SvgRenderer, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowHandle, actions, canvas, div, point, prelude::*, px, quad, rgb,
+    size, svg, transparent_black,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::settings::{DefaultZoom, Settings, StoredWindowBounds};
@@ -34,6 +35,7 @@ actions!(
         OpenSettings,
         Escape,
         ToggleFullscreen,
+        ToggleBorderless,
         PrevImage,
         NextImage,
         FirstImage,
@@ -55,6 +57,11 @@ const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
 const THUMB_GAP: f32 = 6.0;
 const FILMSTRIP_HOT_ZONE: f32 = 120.0;
+const BORDERLESS_MIN_WIDTH: f32 = 160.0;
+const BORDERLESS_MIN_HEIGHT: f32 = 120.0;
+const BORDERLESS_MIN_WINDOW_SIDE: f32 = 80.0;
+const BORDERLESS_MAX_WINDOW_PX: f32 = 8192.0;
+const BORDERLESS_CONTROLS_HIDE_MS: u64 = 3000;
 const SVG_MIN_LONG_SIDE: u32 = 1024;
 const SVG_MAX_LONG_SIDE: u32 = 4096;
 const SLIDER_WIDTH: f32 = 120.0;
@@ -107,6 +114,12 @@ struct DragState {
     start_pan: PointF,
 }
 
+#[derive(Clone, Copy)]
+enum StickerAnchor {
+    Center,
+    Cursor(Point<Pixels>),
+}
+
 struct Notice {
     message: String,
     error: bool,
@@ -114,6 +127,7 @@ struct Notice {
 
 pub struct LumenApp {
     focus_handle: FocusHandle,
+    window_handle: WindowHandle<LumenApp>,
     font_names: Vec<String>,
     font_list_open: bool,
     settings: Settings,
@@ -124,6 +138,7 @@ pub struct LumenApp {
     slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     slider_drag: bool,
     filmstrip_visible: bool,
+    borderless: bool,
     zoom_menu_open: bool,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
@@ -142,6 +157,17 @@ pub struct LumenApp {
     anim_frame: usize,
     anim_generation: u64,
     menu_open: bool,
+    notice_generation: u64,
+    borderless_return_bounds: Option<Bounds<Pixels>>,
+    borderless_fit_area: Option<SizeF>,
+    borderless_was_maximized: bool,
+    borderless_pending: bool,
+    borderless_chrome: Option<(isize, isize)>,
+    sticker_drag: Option<Point<Pixels>>,
+    borderless_controls_visible: bool,
+    borderless_controls_hovered: bool,
+    borderless_last_activity: Instant,
+    borderless_hide_running: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_failed: HashSet<PathBuf>,
     thumb_requested: HashSet<PathBuf>,
@@ -167,8 +193,13 @@ impl LumenApp {
             let _ = weak.update(cx, |this, _cx| this.persist_window_bounds(bounds));
             true
         });
+        let window_handle = window
+            .window_handle()
+            .downcast::<LumenApp>()
+            .expect("window root view is LumenApp");
         let mut app = Self {
             focus_handle,
+            window_handle,
             font_names: Vec::new(),
             font_list_open: false,
             settings,
@@ -179,6 +210,7 @@ impl LumenApp {
             slider_bounds: Rc::new(RefCell::new(None)),
             slider_drag: false,
             filmstrip_visible: false,
+            borderless: false,
             zoom_menu_open: false,
             entries: Vec::new(),
             dir: None,
@@ -197,6 +229,17 @@ impl LumenApp {
             anim_frame: 0,
             anim_generation: 0,
             menu_open: false,
+            notice_generation: 0,
+            borderless_return_bounds: None,
+            borderless_fit_area: None,
+            borderless_was_maximized: false,
+            borderless_pending: false,
+            borderless_chrome: None,
+            sticker_drag: None,
+            borderless_controls_visible: false,
+            borderless_controls_hovered: false,
+            borderless_last_activity: Instant::now(),
+            borderless_hide_running: false,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_requested: HashSet::new(),
@@ -218,6 +261,23 @@ impl LumenApp {
         if !self.settings.remember_window {
             return;
         }
+        let bounds = if self.borderless {
+            let size = self
+                .borderless_return_bounds
+                .map(|saved| saved.size)
+                .unwrap_or(bounds.size);
+            let dx = (f32::from(bounds.size.width) - f32::from(size.width)) / 2.0;
+            let dy = (f32::from(bounds.size.height) - f32::from(size.height)) / 2.0;
+            Bounds {
+                origin: point(
+                    px(f32::from(bounds.origin.x) + dx),
+                    px(f32::from(bounds.origin.y) + dy),
+                ),
+                size,
+            }
+        } else {
+            bounds
+        };
         self.settings.window_bounds = Some(StoredWindowBounds {
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
@@ -262,20 +322,34 @@ impl LumenApp {
 
     // ----- notices -----
 
-    fn set_error_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.notice = Some(Notice {
-            message,
-            error: true,
-        });
+    fn show_notice(&mut self, message: String, error: bool, cx: &mut Context<Self>) {
+        self.notice_generation += 1;
+        let generation = self.notice_generation;
+        self.notice = Some(Notice { message, error });
+        let delay = if error {
+            Duration::from_millis(4200)
+        } else {
+            Duration::from_millis(2600)
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice_generation == generation && this.notice.is_some() {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
+    fn set_error_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.show_notice(message, true, cx);
+    }
+
     fn set_info_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.notice = Some(Notice {
-            message,
-            error: false,
-        });
-        cx.notify();
+        self.show_notice(message, false, cx);
     }
 
     fn restore_target_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
@@ -342,15 +416,15 @@ impl LumenApp {
         self.pick_folder(cx);
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
             self.close_settings(cx);
         } else {
-            self.open_settings(cx);
+            self.open_settings(window, cx);
         }
     }
 
-    fn on_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_open || self.zoom_menu_open {
             self.menu_open = false;
             self.zoom_menu_open = false;
@@ -362,6 +436,422 @@ impl LumenApp {
                 self.settings_open = false;
             }
             cx.notify();
+        } else if self.borderless_pending {
+            self.borderless_pending = false;
+            cx.notify();
+        } else if self.borderless {
+            self.set_borderless(false, window, cx);
+        }
+    }
+
+    fn set_borderless(&mut self, borderless: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.borderless == borderless {
+            return;
+        }
+        self.borderless_pending = false;
+        self.menu_open = false;
+        self.zoom_menu_open = false;
+        self.filmstrip_visible = false;
+        self.drag = None;
+        self.sticker_drag = None;
+        self.slider_drag = false;
+        self.borderless_controls_hovered = false;
+        if borderless {
+            let (return_bounds, maximized) = match window.window_bounds() {
+                WindowBounds::Maximized(bounds) => (bounds, true),
+                WindowBounds::Windowed(bounds) => (bounds, false),
+                WindowBounds::Fullscreen(bounds) => (bounds, false),
+            };
+            let normal_bounds = window.bounds();
+            let normal_viewer = SizeF {
+                width: f32::from(normal_bounds.size.width).max(1.0),
+                height: (f32::from(normal_bounds.size.height) - TITLEBAR_HEIGHT - BOTTOM_BAR_HEIGHT)
+                    .max(1.0),
+            };
+            let keep_fixed_scale = if matches!(self.zoom, ZoomMode::Fixed(_)) {
+                self.displayed.as_ref().map(|displayed| {
+                    view::effective_scale(
+                        self.view_state(),
+                        normal_viewer,
+                        SizeF {
+                            width: displayed.width as f32,
+                            height: displayed.height as f32,
+                        },
+                        window.scale_factor(),
+                        self.settings.fit_allow_upscale,
+                    )
+                })
+            } else {
+                None
+            };
+            self.borderless_return_bounds = Some(return_bounds);
+            self.borderless_fit_area = Some(normal_viewer);
+            self.borderless_was_maximized = maximized;
+            self.borderless_chrome = enter_sticker_chrome(window);
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            self.borderless = true;
+            self.borderless_controls_visible = true;
+            self.borderless_last_activity = Instant::now();
+            self.pan = PointF::default();
+            self.notice = None;
+            if let Some(scale) = keep_fixed_scale {
+                self.zoom = ZoomMode::Fixed(scale);
+                let _ = self.set_sticker_zoom(ZoomMode::Fixed(scale), window, cx);
+            } else {
+                self.zoom = ZoomMode::Fit;
+                self.fit_borderless_window(window, cx);
+            }
+            self.ensure_borderless_hide(cx);
+        } else {
+            self.borderless = false;
+            self.borderless_fit_area = None;
+            self.borderless_controls_visible = false;
+            self.restore_borderless_window(window, cx);
+            self.notice = None;
+        }
+        cx.notify();
+    }
+
+    fn fit_borderless_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bounds) = self.sticker_fit_bounds(window, cx) {
+            self.apply_sticker_bounds(window, cx, bounds);
+        }
+    }
+
+    fn sticker_fit_bounds(&self, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+        let displayed = self.displayed.as_ref()?;
+        let pixel_scale = window.scale_factor();
+        if displayed.width == 0 || displayed.height == 0 || pixel_scale <= 0.0 {
+            return None;
+        }
+        let area = window.display(cx)?.visible_bounds();
+        let work_area = SizeF {
+            width: f32::from(area.size.width).max(1.0),
+            height: f32::from(area.size.height).max(1.0),
+        };
+        let reference = self.borderless_fit_area.unwrap_or(work_area);
+        let native = SizeF {
+            width: displayed.width as f32 / pixel_scale,
+            height: displayed.height as f32 / pixel_scale,
+        };
+        let max = SizeF {
+            width: reference.width.min(work_area.width).max(1.0),
+            height: reference.height.min(work_area.height).max(1.0),
+        };
+        let framed = if self.settings.fit_allow_upscale {
+            let image = SizeF {
+                width: displayed.width as f32,
+                height: displayed.height as f32,
+            };
+            let scale = view::fit_scale(max, image, pixel_scale, true);
+            SizeF {
+                width: (image.width * scale / pixel_scale).max(1.0),
+                height: (image.height * scale / pixel_scale).max(1.0),
+            }
+        } else {
+            let min = SizeF {
+                width: BORDERLESS_MIN_WIDTH,
+                height: BORDERLESS_MIN_HEIGHT,
+            };
+            view::frame_size(native, max, min)
+        };
+        let current = window.bounds();
+        let center_x = f32::from(current.origin.x) + f32::from(current.size.width) / 2.0;
+        let center_y = f32::from(current.origin.y) + f32::from(current.size.height) / 2.0;
+        let x = clamp_window_origin(
+            center_x - framed.width / 2.0,
+            f32::from(area.origin.x),
+            f32::from(area.size.width),
+            framed.width,
+        );
+        let y = clamp_window_origin(
+            center_y - framed.height / 2.0,
+            f32::from(area.origin.y),
+            f32::from(area.size.height),
+            framed.height,
+        );
+        Some(Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(framed.width), px(framed.height)),
+        })
+    }
+
+    fn apply_sticker_bounds(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        bounds: Bounds<Pixels>,
+    ) {
+        if set_window_client_bounds(window, bounds) {
+            window.bounds_changed(cx);
+        }
+    }
+
+    fn sticker_scale_bounds(
+        &self,
+        window: &Window,
+        image: SizeF,
+        scale: f32,
+        anchor: StickerAnchor,
+    ) -> Bounds<Pixels> {
+        let pixel_scale = window.scale_factor().max(0.01);
+        let current = window.bounds();
+        let cur_w = f32::from(current.size.width).max(1.0);
+        let cur_h = f32::from(current.size.height).max(1.0);
+        let width = (image.width * scale / pixel_scale).max(1.0);
+        let height = (image.height * scale / pixel_scale).max(1.0);
+        let (x, y) = match anchor {
+            StickerAnchor::Center => {
+                let center_x = f32::from(current.origin.x) + cur_w / 2.0;
+                let center_y = f32::from(current.origin.y) + cur_h / 2.0;
+                (center_x - width / 2.0, center_y - height / 2.0)
+            }
+            StickerAnchor::Cursor(position) => {
+                let local_x = f32::from(position.x);
+                let local_y = f32::from(position.y);
+                let u = local_x / cur_w;
+                let v = local_y / cur_h;
+                let screen_x = f32::from(current.origin.x) + local_x;
+                let screen_y = f32::from(current.origin.y) + local_y;
+                (screen_x - u * width, screen_y - v * height)
+            }
+        };
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(width), px(height)),
+        }
+    }
+
+    fn set_sticker_zoom(
+        &mut self,
+        zoom: ZoomMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(image) = self.image_size() else {
+            return false;
+        };
+        let pixel_scale = window.scale_factor();
+        if pixel_scale <= 0.0 {
+            return false;
+        }
+        match zoom {
+            ZoomMode::Fit => {
+                let Some(bounds) = self.sticker_fit_bounds(window, cx) else {
+                    return false;
+                };
+                self.zoom = ZoomMode::Fit;
+                self.pan = PointF::default();
+                self.apply_sticker_bounds(window, cx, bounds);
+                true
+            }
+            ZoomMode::Fixed(scale) => {
+                let (min_scale, max_scale) = sticker_scale_limits(image, pixel_scale);
+                let scale = scale.clamp(min_scale, max_scale);
+                let bounds = self.sticker_scale_bounds(window, image, scale, StickerAnchor::Center);
+                self.zoom = ZoomMode::Fixed(scale);
+                self.pan = PointF::default();
+                self.apply_sticker_bounds(window, cx, bounds);
+                true
+            }
+        }
+    }
+
+    fn zoom_sticker_at(
+        &mut self,
+        factor: f32,
+        cursor: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(image) = self.image_size() else {
+            return false;
+        };
+        let pixel_scale = window.scale_factor();
+        if !factor.is_finite() || factor <= 0.0 || pixel_scale <= 0.0 {
+            return false;
+        }
+        let viewport = self.viewer_size(window);
+        let current = view::effective_scale(self.view_state(), viewport, image, pixel_scale, true);
+        let (min_scale, max_scale) = sticker_scale_limits(image, pixel_scale);
+        let scale = (current * factor).clamp(min_scale, max_scale);
+        if (scale - current).abs() <= f32::EPSILON {
+            return false;
+        }
+        let anchor = match cursor {
+            Some(position) => StickerAnchor::Cursor(position),
+            None => StickerAnchor::Center,
+        };
+        let bounds = self.sticker_scale_bounds(window, image, scale, anchor);
+        self.zoom = ZoomMode::Fixed(scale);
+        self.pan = PointF::default();
+        self.apply_sticker_bounds(window, cx, bounds);
+        true
+    }
+
+    fn restore_borderless_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.borderless_return_bounds.take() else {
+            return;
+        };
+        let was_maximized = std::mem::take(&mut self.borderless_was_maximized);
+        let current = window.bounds();
+        let center_x = f32::from(current.origin.x) + f32::from(current.size.width) / 2.0;
+        let center_y = f32::from(current.origin.y) + f32::from(current.size.height) / 2.0;
+        leave_sticker_chrome(window, self.borderless_chrome.take());
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        let width = f32::from(saved.size.width).max(1.0);
+        let height = f32::from(saved.size.height).max(1.0);
+        let (x, y) = match window.display(cx).map(|display| display.visible_bounds()) {
+            Some(area) => (
+                clamp_window_origin(
+                    center_x - width / 2.0,
+                    f32::from(area.origin.x),
+                    f32::from(area.size.width),
+                    width,
+                ),
+                clamp_window_origin(
+                    center_y - height / 2.0,
+                    f32::from(area.origin.y),
+                    f32::from(area.size.height),
+                    height,
+                ),
+            ),
+            None => (center_x - width / 2.0, center_y - height / 2.0),
+        };
+        if set_window_client_bounds(
+            window,
+            Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(width), px(height)),
+            },
+        ) {
+            window.bounds_changed(cx);
+        }
+        if was_maximized {
+            window.zoom_window();
+        }
+    }
+
+    fn on_toggle_borderless(
+        &mut self,
+        _: &ToggleBorderless,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open {
+            self.toggle_borderless(window, cx);
+        }
+    }
+
+    fn toggle_borderless(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.borderless_pending {
+            self.borderless_pending = false;
+            cx.notify();
+        } else if self.borderless {
+            self.set_borderless(false, window, cx);
+        } else if window.is_fullscreen() {
+            window.toggle_fullscreen();
+            self.borderless_pending = true;
+            self.enter_borderless_when_windowed(window, cx);
+        } else {
+            self.set_borderless(true, window, cx);
+        }
+    }
+
+    fn enter_borderless_when_windowed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = this.update_in(cx, |this, window, cx| {
+                    if !this.borderless_pending {
+                        return true;
+                    }
+                    if window.is_fullscreen() {
+                        return false;
+                    }
+                    this.borderless_pending = false;
+                    this.set_borderless(true, window, cx);
+                    true
+                });
+                match done {
+                    Ok(true) | Err(_) => return,
+                    Ok(false) => continue,
+                }
+            }
+            let _ = this.update_in(cx, |this, _, _| {
+                this.borderless_pending = false;
+            });
+        })
+        .detach();
+    }
+
+    fn note_borderless_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.borderless {
+            return;
+        }
+        self.borderless_last_activity = Instant::now();
+        if !self.borderless_controls_visible {
+            self.borderless_controls_visible = true;
+            cx.notify();
+        }
+        self.ensure_borderless_hide(cx);
+    }
+
+    fn ensure_borderless_hide(&mut self, cx: &mut Context<Self>) {
+        if self.borderless_hide_running || !self.borderless {
+            return;
+        }
+        self.borderless_hide_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if !this.borderless || !this.borderless_controls_visible {
+                        this.borderless_hide_running = false;
+                        return false;
+                    }
+                    if this.borderless_controls_hovered
+                        || this.menu_open
+                        || this.zoom_menu_open
+                        || this.slider_drag
+                    {
+                        this.borderless_last_activity = Instant::now();
+                        return true;
+                    }
+                    if this.borderless_last_activity.elapsed()
+                        >= Duration::from_millis(BORDERLESS_CONTROLS_HIDE_MS)
+                    {
+                        this.borderless_controls_visible = false;
+                        this.borderless_hide_running = false;
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_borderless_hover(
+        &mut self,
+        hovered: &bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.borderless {
+            return;
+        }
+        self.borderless_controls_hovered = *hovered;
+        if *hovered {
+            self.note_borderless_activity(cx);
         }
     }
 
@@ -371,10 +861,17 @@ impl LumenApp {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if self.borderless || self.borderless_pending {
+            return;
+        }
         window.toggle_fullscreen();
     }
 
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.borderless_pending = false;
+        if self.borderless {
+            self.set_borderless(false, window, cx);
+        }
         self.settings_open = true;
         self.menu_open = false;
         self.zoom_menu_open = false;
@@ -409,7 +906,10 @@ impl LumenApp {
             "Consolas".to_string(),
         ];
         for want in wanted.drain(..) {
-            if let Some(pos) = pool.iter().position(|name| name.eq_ignore_ascii_case(&want)) {
+            if let Some(pos) = pool
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&want))
+            {
                 ordered.push(pool.remove(pos));
             }
         }
@@ -431,10 +931,7 @@ impl LumenApp {
         mutate(&mut self.settings);
         self.settings.normalize();
         if let Err(err) = self.settings.save() {
-            self.notice = Some(Notice {
-                message: format!("保存设置失败：{err:#}"),
-                error: true,
-            });
+            self.show_notice(format!("保存设置失败：{err:#}"), true, cx);
         }
         if old.cache_budget_mb != self.settings.cache_budget_mb {
             self.evict_cache(cx);
@@ -447,7 +944,8 @@ impl LumenApp {
                 self.anim_frame = 0;
             }
         }
-        if old.preload_neighbors != self.settings.preload_neighbors && self.settings.preload_neighbors
+        if old.preload_neighbors != self.settings.preload_neighbors
+            && self.settings.preload_neighbors
         {
             self.preload_neighbors(cx);
         }
@@ -752,18 +1250,37 @@ impl LumenApp {
                 format_label,
                 file_size,
             });
-            self.zoom = match self.settings.default_zoom {
+            let default_zoom = if self.borderless {
+                DefaultZoom::Fit
+            } else {
+                self.settings.default_zoom
+            };
+            self.zoom = match default_zoom {
                 DefaultZoom::Fit => ZoomMode::Fit,
                 DefaultZoom::Actual => ZoomMode::Fixed(1.0),
             };
             self.pan = PointF::default();
             self.drag = None;
+            self.sticker_drag = None;
             self.notice = None;
             self.zoom_menu_open = false;
             self.anim_frame = 0;
             self.anim_generation += 1;
             if animated && self.settings.autoplay_animation {
                 self.start_animation(cx);
+            }
+            if self.borderless {
+                self.note_borderless_activity(cx);
+                let handle = self.window_handle;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |this, window, cx| {
+                        if !this.borderless {
+                            return;
+                        }
+                        this.fit_borderless_window(window, cx);
+                        cx.notify();
+                    });
+                });
             }
             self.evict_cache(cx);
         }
@@ -782,46 +1299,48 @@ impl LumenApp {
             return;
         }
         let generation = self.anim_generation;
-        cx.spawn(async move |this, cx| loop {
-            let delay = match this.update(cx, |this, _cx| {
-                if this.anim_generation != generation {
-                    return None;
-                }
-                let displayed = this.displayed.as_ref()?;
-                let count = displayed.image.frame_count();
-                if count <= 1 {
-                    return None;
-                }
-                let frame = this.anim_frame % count;
-                let (numer, denom) = displayed.image.delay(frame).numer_denom_ms();
-                let millis = if denom == 0 {
-                    100
-                } else {
-                    (numer as u64 / denom as u64).max(20)
+        cx.spawn(async move |this, cx| {
+            loop {
+                let delay = match this.update(cx, |this, _cx| {
+                    if this.anim_generation != generation {
+                        return None;
+                    }
+                    let displayed = this.displayed.as_ref()?;
+                    let count = displayed.image.frame_count();
+                    if count <= 1 {
+                        return None;
+                    }
+                    let frame = this.anim_frame % count;
+                    let (numer, denom) = displayed.image.delay(frame).numer_denom_ms();
+                    let millis = if denom == 0 {
+                        100
+                    } else {
+                        (numer as u64 / denom as u64).max(20)
+                    };
+                    Some(Duration::from_millis(millis))
+                }) {
+                    Ok(Some(delay)) => delay,
+                    _ => break,
                 };
-                Some(Duration::from_millis(millis))
-            }) {
-                Ok(Some(delay)) => delay,
-                _ => break,
-            };
-            cx.background_executor().timer(delay).await;
-            let advanced = this.update(cx, |this, cx| {
-                if this.anim_generation != generation {
-                    return false;
+                cx.background_executor().timer(delay).await;
+                let advanced = this.update(cx, |this, cx| {
+                    if this.anim_generation != generation {
+                        return false;
+                    }
+                    let Some(displayed) = this.displayed.as_ref() else {
+                        return false;
+                    };
+                    let count = displayed.image.frame_count();
+                    if count <= 1 {
+                        return false;
+                    }
+                    this.anim_frame = (this.anim_frame + 1) % count;
+                    cx.notify();
+                    true
+                });
+                if !matches!(advanced, Ok(true)) {
+                    break;
                 }
-                let Some(displayed) = this.displayed.as_ref() else {
-                    return false;
-                };
-                let count = displayed.image.frame_count();
-                if count <= 1 {
-                    return false;
-                }
-                this.anim_frame = (this.anim_frame + 1) % count;
-                cx.notify();
-                true
-            });
-            if !matches!(advanced, Ok(true)) {
-                break;
             }
         })
         .detach();
@@ -903,7 +1422,10 @@ impl LumenApp {
     }
 
     fn evict_cache(&mut self, cx: &mut Context<Self>) {
-        let pinned = self.displayed.as_ref().map(|displayed| displayed.path.clone());
+        let pinned = self
+            .displayed
+            .as_ref()
+            .map(|displayed| displayed.path.clone());
         while self.cache_bytes > self.settings.cache_budget_bytes() {
             let victim = self
                 .cache
@@ -950,9 +1472,7 @@ impl LumenApp {
         let start = if len <= count {
             0
         } else {
-            self.index
-                .saturating_sub(count / 2)
-                .min(len - count)
+            self.index.saturating_sub(count / 2).min(len - count)
         };
         start..(start + count).min(len)
     }
@@ -1049,6 +1569,10 @@ impl LumenApp {
 
     // ----- viewport / zoom / pan -----
 
+    fn fit_allow_upscale(&self) -> bool {
+        self.borderless || self.settings.fit_allow_upscale
+    }
+
     fn view_state(&self) -> ViewState {
         ViewState {
             zoom: self.zoom,
@@ -1065,16 +1589,25 @@ impl LumenApp {
 
     fn viewer_size(&self, window: &Window) -> SizeF {
         let total = viewport_size(window);
+        let chrome = if self.borderless {
+            0.0
+        } else {
+            TITLEBAR_HEIGHT + BOTTOM_BAR_HEIGHT
+        };
         SizeF {
             width: total.width,
-            height: (total.height - TITLEBAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(1.0),
+            height: (total.height - chrome).max(1.0),
         }
     }
 
     fn viewer_origin(&self, _window: &Window) -> PointF {
         PointF {
             x: 0.0,
-            y: TITLEBAR_HEIGHT,
+            y: if self.borderless {
+                0.0
+            } else {
+                TITLEBAR_HEIGHT
+            },
         }
     }
 
@@ -1093,7 +1626,7 @@ impl LumenApp {
             viewport,
             image_size,
             window.scale_factor(),
-            self.settings.fit_allow_upscale,
+            self.fit_allow_upscale(),
             cursor_from_center,
             factor,
         );
@@ -1105,7 +1638,14 @@ impl LumenApp {
         true
     }
 
-    fn zoom_at_center(&mut self, factor: f32, window: &Window, cx: &mut Context<Self>) {
+    fn zoom_at_center(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.borderless {
+            if self.zoom_sticker_at(factor, None, window, cx) {
+                self.note_borderless_activity(cx);
+                cx.notify();
+            }
+            return;
+        }
         let viewport = self.viewer_size(window);
         let origin = self.viewer_origin(window);
         let center = point(
@@ -1128,7 +1668,7 @@ impl LumenApp {
             viewport,
             image_size,
             pixel_scale,
-            self.settings.fit_allow_upscale,
+            self.fit_allow_upscale(),
         );
         if current <= 0.0 {
             return;
@@ -1139,12 +1679,15 @@ impl LumenApp {
             viewport,
             image_size,
             pixel_scale,
-            self.settings.fit_allow_upscale,
+            self.fit_allow_upscale(),
             PointF::default(),
             factor,
         );
         self.zoom = next.zoom;
         self.pan = next.pan;
+        if self.borderless {
+            self.note_borderless_activity(cx);
+        }
         cx.notify();
     }
 
@@ -1186,19 +1729,40 @@ impl LumenApp {
         }
     }
 
-    fn on_zoom_fit(&mut self, _: &ZoomFit, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open {
+    fn on_zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        if self.borderless {
+            if self.set_sticker_zoom(ZoomMode::Fit, window, cx) {
+                self.note_borderless_activity(cx);
+                cx.notify();
+            }
+        } else {
             self.fit_view(cx);
         }
     }
 
-    fn on_zoom_actual(&mut self, _: &ZoomActual, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open {
+    fn on_zoom_actual(&mut self, _: &ZoomActual, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        if self.borderless {
+            if self.set_sticker_zoom(ZoomMode::Fixed(1.0), window, cx) {
+                self.note_borderless_activity(cx);
+                cx.notify();
+            }
+        } else {
             self.actual_view(cx);
         }
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.menu_open || self.zoom_menu_open {
             self.menu_open = false;
             self.zoom_menu_open = false;
@@ -1206,6 +1770,25 @@ impl LumenApp {
             return;
         }
         if self.displayed.is_none() || event.button != MouseButton::Left {
+            return;
+        }
+        if self.borderless {
+            if event.click_count >= 2 {
+                let target = match self.zoom {
+                    ZoomMode::Fit => ZoomMode::Fixed(1.0),
+                    ZoomMode::Fixed(_) => ZoomMode::Fit,
+                };
+                if self.set_sticker_zoom(target, window, cx) {
+                    self.note_borderless_activity(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            if event.modifiers.alt {
+                begin_window_move(window);
+                return;
+            }
+            self.sticker_drag = Some(event.position);
             return;
         }
         if event.click_count >= 2 {
@@ -1226,7 +1809,7 @@ impl LumenApp {
             self.viewer_size(window),
             image_size,
             window.scale_factor(),
-            self.settings.fit_allow_upscale,
+            self.fit_allow_upscale(),
         )
         .pan;
         self.drag = Some(DragState {
@@ -1236,7 +1819,28 @@ impl LumenApp {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.borderless {
+            let Some(start) = self.sticker_drag else {
+                return;
+            };
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.sticker_drag = None;
+                return;
+            }
+            let dx = f32::from(event.position.x) - f32::from(start.x);
+            let dy = f32::from(event.position.y) - f32::from(start.y);
+            if dx * dx + dy * dy > 9.0 {
+                self.sticker_drag = None;
+                begin_window_move(window);
+            }
+            return;
+        }
         let Some(drag) = &self.drag else {
             return;
         };
@@ -1264,7 +1868,7 @@ impl LumenApp {
             viewport,
             image_size,
             pixel_scale,
-            self.settings.fit_allow_upscale,
+            self.fit_allow_upscale(),
         );
         let pan = view::clamp_pan(candidate, scale, viewport, image_size, pixel_scale);
         if pan != self.pan {
@@ -1274,7 +1878,9 @@ impl LumenApp {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
+        let dragged = self.drag.take().is_some();
+        let sticker = self.sticker_drag.take().is_some();
+        if dragged || sticker {
             cx.notify();
         }
     }
@@ -1288,14 +1894,30 @@ impl LumenApp {
             return;
         }
         let factor = 1.15_f32.powf(steps);
-        if self.zoom_at_point(factor, event.position, window) {
+        let changed = if self.borderless {
+            self.zoom_sticker_at(factor, Some(event.position), window, cx)
+        } else {
+            self.zoom_at_point(factor, event.position, window)
+        };
+        if changed {
+            if self.borderless {
+                self.note_borderless_activity(cx);
+            }
             cx.notify();
         }
     }
 
     fn on_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
         let factor = (1.0 + event.delta).clamp(0.1, 10.0);
-        if self.zoom_at_point(factor, event.position, window) {
+        let changed = if self.borderless {
+            self.zoom_sticker_at(factor, Some(event.position), window, cx)
+        } else {
+            self.zoom_at_point(factor, event.position, window)
+        };
+        if changed {
+            if self.borderless {
+                self.note_borderless_activity(cx);
+            }
             cx.notify();
         }
     }
@@ -1329,6 +1951,13 @@ impl LumenApp {
         if self.settings_open || self.displayed.is_none() {
             return;
         }
+        if self.borderless {
+            if self.filmstrip_visible {
+                self.filmstrip_visible = false;
+            }
+            self.note_borderless_activity(cx);
+            return;
+        }
         let origin = self.viewer_origin(window);
         let viewer = self.viewer_size(window);
         let x = f32::from(event.position.x);
@@ -1346,7 +1975,12 @@ impl LumenApp {
         }
     }
 
-    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
         self.slider_drag = false;
     }
 
@@ -1376,14 +2010,11 @@ impl LumenApp {
         };
 
         let left = if self.settings_open {
-            div()
-                .flex()
-                .items_center()
-                .child(icon_button(
-                    "title-back",
-                    ICON_CHEVRON_LEFT,
-                    cx.listener(|this, _: &ClickEvent, _window, cx| this.close_settings(cx)),
-                ))
+            div().flex().items_center().child(icon_button(
+                "title-back",
+                ICON_CHEVRON_LEFT,
+                cx.listener(|this, _: &ClickEvent, _window, cx| this.close_settings(cx)),
+            ))
         } else {
             div()
                 .flex()
@@ -1405,8 +2036,15 @@ impl LumenApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette().text))
                         .hover(|style| style.bg(rgb(palette().title_action_hover)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_file(cx)))
-                        .child(svg().path(ICON_FILE).size(px(15.)).text_color(rgb(palette().text)))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_file(cx)),
+                        )
+                        .child(
+                            svg()
+                                .path(ICON_FILE)
+                                .size(px(15.))
+                                .text_color(rgb(palette().text)),
+                        )
                         .child("打开"),
                 )
                 .child(icon_button(
@@ -1420,22 +2058,35 @@ impl LumenApp {
         if !self.settings_open {
             right = right
                 .child(
-                    div().flex().items_center().gap(px(2.)).mr(px(4.)).child(icon_button(
-                        "title-settings",
-                        ICON_GEAR,
-                        cx.listener(|this, _: &ClickEvent, _window, cx| this.open_settings(cx)),
-                    ))
-                    .child(icon_button(
-                        "title-menu",
-                        ICON_MORE,
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.menu_open = !this.menu_open;
-                            this.zoom_menu_open = false;
-                            cx.notify();
-                        }),
-                    )),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .mr(px(4.))
+                        .child(icon_button(
+                            "title-settings",
+                            ICON_GEAR,
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_settings(window, cx)
+                            }),
+                        ))
+                        .child(icon_button(
+                            "title-menu",
+                            ICON_MORE,
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.menu_open = !this.menu_open;
+                                this.zoom_menu_open = false;
+                                cx.notify();
+                            }),
+                        )),
                 )
-                .child(div().w(px(1.)).h(px(18.)).bg(rgb(palette().border_strong)).mr(px(4.)));
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(18.))
+                        .bg(rgb(palette().border_strong))
+                        .mr(px(4.)),
+                );
         }
         right = right
             .child(window_control_button(
@@ -1470,6 +2121,7 @@ impl LumenApp {
             .bg(rgb(palette().surface))
             .border_b_1()
             .border_color(rgb(palette().border))
+            .occlude()
             .flex()
             .items_center()
             .justify_between()
@@ -1504,7 +2156,7 @@ impl LumenApp {
         let pixel_scale = window.scale_factor();
 
         if let Some(displayed) = &self.displayed {
-            let allow_upscale = self.settings.fit_allow_upscale;
+            let allow_upscale = self.fit_allow_upscale();
             let image_size = SizeF {
                 width: displayed.width as f32,
                 height: displayed.height as f32,
@@ -1514,8 +2166,15 @@ impl LumenApp {
             let resolved = view::resolve(state, viewer, image_size, pixel_scale, allow_upscale);
             let logical_width = image_size.width * resolved.scale / pixel_scale;
             let logical_height = image_size.height * resolved.scale / pixel_scale;
-            let pannable = logical_width > viewer.width + 0.5 || logical_height > viewer.height + 0.5;
-            let cursor = if self.drag.is_some() {
+            let pannable =
+                logical_width > viewer.width + 0.5 || logical_height > viewer.height + 0.5;
+            let cursor = if self.borderless {
+                if self.sticker_drag.is_some() {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                }
+            } else if self.drag.is_some() {
                 CursorStyle::ClosedHand
             } else if pannable {
                 CursorStyle::OpenHand
@@ -1588,12 +2247,21 @@ impl LumenApp {
                     notice.message.clone(),
                     Some("把图片或 SVG 拖到这里 · 或按 Ctrl+O 打开文件"),
                     None,
-                    if notice.error { palette().danger } else { palette().text },
+                    if notice.error {
+                        palette().danger
+                    } else {
+                        palette().text
+                    },
                 )
                 .into_any_element()
             } else if let Some(target) = &self.target {
-                empty_state(format!("正在打开 {}", display_name(target)), None, None, palette().text)
-                    .into_any_element()
+                empty_state(
+                    format!("正在打开 {}", display_name(target)),
+                    None,
+                    None,
+                    palette().text,
+                )
+                .into_any_element()
             } else {
                 empty_state(
                     "拖入图片或文件夹".into(),
@@ -1679,7 +2347,7 @@ impl LumenApp {
                         height: displayed.height as f32,
                     },
                     pixel_scale,
-                    self.settings.fit_allow_upscale,
+                    self.fit_allow_upscale(),
                 )
             })
             .unwrap_or(1.0);
@@ -1696,7 +2364,12 @@ impl LumenApp {
             .text_color(rgb(palette().text_secondary));
         if let Some(displayed) = &self.displayed {
             left = left
-                .child(svg().path(ICON_IMAGE).size(px(14.)).text_color(rgb(palette().text_muted)))
+                .child(
+                    svg()
+                        .path(ICON_IMAGE)
+                        .size(px(14.))
+                        .text_color(rgb(palette().text_muted)),
+                )
                 .child(div().flex_none().child(displayed.format_label.clone()))
                 .child(
                     div()
@@ -1791,6 +2464,7 @@ impl LumenApp {
             .bg(rgb(palette().surface))
             .border_t_1()
             .border_color(rgb(palette().border))
+            .occlude()
             .flex()
             .items_center()
             .justify_between()
@@ -1925,9 +2599,19 @@ impl LumenApp {
                 ICON_GEAR,
                 "设置",
                 "Ctrl+,",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.close_menu(cx);
-                    this.open_settings(cx);
+                    this.open_settings(window, cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-borderless",
+                ICON_MAXIMIZE,
+                "无边框模式",
+                "F10",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_menu(cx);
+                    this.toggle_borderless(window, cx);
                 }),
             ))
             .child(horizontal_divider())
@@ -2005,16 +2689,16 @@ impl LumenApp {
 impl Render for LumenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = if self.settings_open {
-            palette().surface
+            Some(palette().surface)
+        } else if self.borderless {
+            None
         } else {
-            canvas_color(self.settings.canvas)
+            Some(canvas_color(self.settings.canvas))
         };
-        let titlebar = self.render_titlebar(window, cx);
         let mut root = div()
             .id("lumen-root")
             .relative()
             .size_full()
-            .bg(rgb(background))
             .text_color(rgb(palette().text))
             .font_family(self.settings.ui_font.clone())
             .track_focus(&self.focus_handle)
@@ -2024,6 +2708,7 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
+            .on_action(cx.listener(Self::on_toggle_borderless))
             .on_action(cx.listener(Self::on_prev_image))
             .on_action(cx.listener(Self::on_next_image))
             .on_action(cx.listener(Self::on_first_image))
@@ -2035,8 +2720,15 @@ impl Render for LumenApp {
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()
-            .flex_col()
-            .child(titlebar);
+            .flex_col();
+        root = match background {
+            Some(background) => root.bg(rgb(background)),
+            None => root.bg(transparent_black()),
+        };
+        if !self.borderless {
+            let titlebar = self.render_titlebar(window, cx);
+            root = root.child(titlebar);
+        }
 
         if self.settings_open {
             root = root.child(
@@ -2048,22 +2740,102 @@ impl Render for LumenApp {
         } else {
             let viewer = self.render_viewer(window, cx);
             let mut viewer_area = div().flex_1().min_h(px(0.)).relative().child(viewer);
-            if self.entries.len() > 1 && self.filmstrip_visible {
+            if !self.borderless && self.entries.len() > 1 && self.filmstrip_visible {
                 viewer_area = viewer_area.child(self.render_filmstrip(cx));
             }
             root = root.child(viewer_area);
-            let bottom_bar = self.render_bottom_bar(window, cx);
-            root = root.child(bottom_bar);
-            if self.menu_open {
-                root = root.child(self.render_menu(cx));
-            }
-            if self.zoom_menu_open && self.displayed.is_some() {
-                root = root.child(self.render_zoom_menu(cx));
+            if self.borderless {
+                if self.borderless_controls_visible {
+                    let name = self
+                        .target
+                        .as_ref()
+                        .or_else(|| self.displayed.as_ref().map(|displayed| &displayed.path))
+                        .map(|path| display_name(path))
+                        .unwrap_or_else(|| "Lumen".into());
+                    let zoom_text = self.displayed.as_ref().map(|displayed| {
+                        let viewer = self.viewer_size(window);
+                        let scale = view::effective_scale(
+                            self.view_state(),
+                            viewer,
+                            SizeF {
+                                width: displayed.width as f32,
+                                height: displayed.height as f32,
+                            },
+                            window.scale_factor(),
+                            self.fit_allow_upscale(),
+                        );
+                        format!("{}%", (scale * 100.0).round() as i32)
+                    });
+                    let mut label = div().flex().flex_col().items_center().gap(px(2.)).flex_1().min_w(px(0.)).child(
+                        div()
+                            .w_full()
+                            .max_w(px(420.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette().text))
+                            .child(name),
+                    );
+                    if let Some(zoom_text) = zoom_text {
+                        label = label.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(palette().text_secondary))
+                                .child(zoom_text),
+                        );
+                    }
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .top(px(10.))
+                            .left_0()
+                            .right_0()
+                            .px(px(44.))
+                            .flex()
+                            .justify_center()
+                            .child(label),
+                    );
+                    root = root.child(
+                        div()
+                            .id("borderless-exit")
+                            .absolute()
+                            .top(px(10.))
+                            .right(px(10.))
+                            .size(px(30.))
+                            .rounded(px(4.))
+                            .bg(rgb(0x000000).opacity(0.45))
+                            .hover(|style| style.bg(rgb(0x000000).opacity(0.7)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .occlude()
+                            .on_hover(cx.listener(Self::on_borderless_hover))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.set_borderless(false, window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(ICON_CLOSE)
+                                    .size(px(14.))
+                                    .text_color(rgb(palette().text)),
+                            ),
+                    );
+                }
+            } else {
+                let bottom_bar = self.render_bottom_bar(window, cx);
+                root = root.child(bottom_bar);
+                if self.menu_open {
+                    root = root.child(self.render_menu(cx));
+                }
+                if self.zoom_menu_open && self.displayed.is_some() {
+                    root = root.child(self.render_zoom_menu(cx));
+                }
             }
         }
 
         if let Some(notice) = &self.notice {
-            let bottom = if self.settings_open {
+            let bottom = if self.settings_open || self.borderless {
                 24.0
             } else {
                 BOTTOM_BAR_HEIGHT
@@ -2077,6 +2849,235 @@ impl Render for LumenApp {
             root = root.child(render_toast(&notice.message, notice.error, bottom));
         }
         root
+    }
+}
+
+fn clamp_window_origin(desired: f32, area_start: f32, area_extent: f32, extent: f32) -> f32 {
+    if area_extent <= extent {
+        area_start
+    } else {
+        desired.clamp(area_start, area_start + area_extent - extent)
+    }
+}
+
+fn sticker_scale_limits(image: SizeF, pixel_scale: f32) -> (f32, f32) {
+    let longest = image.width.max(image.height).max(1.0);
+    let max_scale =
+        (BORDERLESS_MAX_WINDOW_PX / longest).clamp(view::MIN_SCALE, view::MAX_SCALE);
+    let min_scale = ((BORDERLESS_MIN_WINDOW_SIDE * pixel_scale) / longest)
+        .clamp(view::MIN_SCALE, max_scale);
+    (min_scale, max_scale)
+}
+
+fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsZoomed, SW_RESTORE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        };
+        let hwnd = window_hwnd(window)?;
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let old_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let old_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let remove = (WS_THICKFRAME.0
+                | WS_MAXIMIZEBOX.0
+                | WS_MINIMIZEBOX.0
+                | WS_SYSMENU.0
+                | WS_CAPTION.0) as isize;
+            let style = (old_style & !remove) | WS_POPUP.0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                old_ex_style | WS_EX_TOOLWINDOW.0 as isize,
+            );
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let nonclient = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &nonclient as *const _ as _,
+                std::mem::size_of_val(&nonclient) as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            Some((old_style, old_ex_style))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+fn leave_sticker_chrome(window: &Window, saved: Option<(isize, isize)>) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DEFAULT, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SetWindowLongPtrW, SetWindowPos,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let corner = DWMWCP_DEFAULT;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let nonclient = DWMNCRP_ENABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &nonclient as *const _ as _,
+                std::mem::size_of_val(&nonclient) as u32,
+            );
+            if let Some((style, ex_style)) = saved {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, saved);
+    }
+}
+
+#[cfg(windows)]
+fn window_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(windows::Win32::Foundation::HWND(
+            handle.hwnd.get() as *mut core::ffi::c_void
+        )),
+        _ => None,
+    }
+}
+
+/// Resizes and moves the window so its client area matches `bounds` (logical
+/// pixels), keeping non-client offsets and DPI in sync.
+fn set_window_client_bounds(window: &mut Window, bounds: Bounds<Pixels>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowInfo, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+            ShowWindow, WINDOWINFO,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            window.resize(bounds.size);
+            return false;
+        };
+        let scale = window.scale_factor();
+        if scale <= 0.0 {
+            return false;
+        }
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowInfo(hwnd, &mut info).is_err() {
+                return false;
+            }
+            let frame_left = info.rcClient.left - info.rcWindow.left;
+            let frame_top = info.rcClient.top - info.rcWindow.top;
+            let frame_right = info.rcWindow.right - info.rcClient.right;
+            let frame_bottom = info.rcWindow.bottom - info.rcClient.bottom;
+            let left = (f32::from(bounds.origin.x) * scale).round() as i32;
+            let top = (f32::from(bounds.origin.y) * scale).round() as i32;
+            let width = (f32::from(bounds.size.width) * scale).round() as i32;
+            let height = (f32::from(bounds.size.height) * scale).round() as i32;
+            let outer_x = left - frame_left;
+            let outer_y = top - frame_top;
+            let outer_w = (width + frame_left + frame_right).max(1);
+            let outer_h = (height + frame_top + frame_bottom).max(1);
+            // WM_SIZE/WM_MOVE callbacks cannot re-enter GPUI while the window is
+            // borrowed, so callers refresh the viewport via `Window::bounds_changed`.
+            SetWindowPos(
+                hwnd,
+                None,
+                outer_x,
+                outer_y,
+                outer_w,
+                outer_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_ok()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.resize(bounds.size);
+        false
+    }
+}
+
+fn begin_window_move(window: &Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN};
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCAPTION as usize),
+                LPARAM(0),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.start_window_move();
     }
 }
 
@@ -2098,7 +3099,12 @@ fn icon_button(
         .occlude()
         .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(on_click)
-        .child(svg().path(icon).size(px(15.)).text_color(rgb(palette().text_secondary)))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(15.))
+                .text_color(rgb(palette().text_secondary)),
+        )
 }
 
 fn window_control_button(
@@ -2117,13 +3123,26 @@ fn window_control_button(
         .cursor_pointer()
         .occlude()
         .window_control_area(area)
-        .when(close, |el| el.hover(|style| style.bg(rgb(palette().close_hover))))
-        .when(!close, |el| el.hover(|style| style.bg(rgb(palette().surface_hover))))
-        .child(svg().path(icon).size(px(14.)).text_color(rgb(palette().text)))
+        .when(close, |el| {
+            el.hover(|style| style.bg(rgb(palette().close_hover)))
+        })
+        .when(!close, |el| {
+            el.hover(|style| style.bg(rgb(palette().surface_hover)))
+        })
+        .child(
+            svg()
+                .path(icon)
+                .size(px(14.))
+                .text_color(rgb(palette().text)),
+        )
 }
 
 fn horizontal_divider() -> Div {
-    div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(palette().border))
+    div()
+        .h(px(1.))
+        .mx(px(8.))
+        .my(px(4.))
+        .bg(rgb(palette().border))
 }
 
 fn menu_item(
@@ -2148,7 +3167,12 @@ fn menu_item(
         .text_color(rgb(palette().text))
         .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(on_click)
-        .child(svg().path(icon).size(px(14.)).text_color(rgb(palette().text_muted)))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(14.))
+                .text_color(rgb(palette().text_muted)),
+        )
         .child(div().flex_1().child(label))
         .child(
             div()
@@ -2252,7 +3276,8 @@ struct LoadedImage {
 }
 
 fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
-    let metadata = std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
     let file_size = metadata.len();
     let format_label = format_label(path);
     match decode::decode_file(path)? {
@@ -2300,8 +3325,7 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
         DecodedFile::Svg(bytes) => {
             let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
             let image_size = image.size(0);
-            let longest =
-                (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
+            let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
             let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
                 SVG_MIN_LONG_SIDE as f32 / longest as f32
             } else if longest > SVG_MAX_LONG_SIDE {
@@ -2351,8 +3375,7 @@ fn load_thumbnail(
         DecodedFile::Svg(bytes) => {
             let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
             let image_size = image.size(0);
-            let longest =
-                (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
+            let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
             if longest > 0 && longest < thumbs::THUMB_MAX_WIDTH {
                 let scale = (thumbs::THUMB_MAX_WIDTH as f32 / longest as f32).min(8.0);
                 image = svg_renderer.render_single_frame(&bytes, scale)?;
@@ -2442,7 +3465,12 @@ fn empty_state(title: String, hint: Option<&str>, extra: Option<&str>, title_col
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .child(svg().path(ICON_IMAGE).size(px(30.)).text_color(rgb(palette().text_muted)))
+        .child(
+            svg()
+                .path(ICON_IMAGE)
+                .size(px(30.))
+                .text_color(rgb(palette().text_muted)),
+        )
         .child(
             div()
                 .pt(px(6.))

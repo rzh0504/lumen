@@ -40,6 +40,7 @@ fn main() {
                 KeyBinding::new("ctrl-shift-o", app::OpenFolder, None),
                 KeyBinding::new("ctrl-,", app::OpenSettings, None),
                 KeyBinding::new("f11", app::ToggleFullscreen, None),
+                KeyBinding::new("f10", app::ToggleBorderless, None),
                 KeyBinding::new("escape", app::Escape, None),
                 KeyBinding::new("left", app::PrevImage, None),
                 KeyBinding::new("up", app::PrevImage, None),

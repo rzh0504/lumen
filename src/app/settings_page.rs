@@ -462,7 +462,7 @@ fn associations_section(cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn about_section() -> Div {
-    let shortcuts: [(&str, &str); 11] = [
+    let shortcuts: [(&str, &str); 12] = [
         ("打开文件", "Ctrl+O"),
         ("打开文件夹", "Ctrl+Shift+O"),
         ("打开设置", "Ctrl+,"),
@@ -471,8 +471,9 @@ fn about_section() -> Div {
         ("适应窗口 / 100%", "0 / 1"),
         ("放大 / 缩小", "= / -"),
         ("全屏", "F11"),
+        ("无边框贴图 / 退出", "F10 / Esc"),
         ("缩放（以光标为中心）", "滚轮"),
-        ("平移", "按住左键拖动"),
+        ("平移 / 移动贴图", "按住左键拖动"),
         ("切换适应 / 100%", "双击"),
     ];
     div()

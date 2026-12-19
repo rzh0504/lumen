@@ -23,10 +23,11 @@ Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, TIFF, SVG, WebM (Window
 | `1` | Actual size (100%) |
 | `=` / `-` | Zoom in / out |
 | `F11` | Toggle fullscreen |
+| `F10` | Toggle borderless pin mode (`Esc` exits, drag moves the pinned image) |
 | Mouse wheel | Zoom at cursor |
-| Drag | Pan when zoomed |
+| Drag | Pan when zoomed (normal mode), move the pinned image (borderless) |
 | Double click | Toggle fit / 100% |
-| `Esc` | Close menu / settings |
+| `Esc` | Close menu / settings, exit borderless |
 
 Launching `lumen` again forwards the file to the running window.
 
@@ -34,6 +35,7 @@ Launching `lumen` again forwards the file to the running window.
 
 - The window uses a custom-drawn title bar (drag, double-click maximize, Snap layouts, minimize / maximize / close are native Windows behaviors).
 - Layout follows Windows 11 Photos: title bar, viewer, filmstrip (multi-image folders) and bottom bar with metadata, zoom slider and zoom presets.
+- Borderless mode pins the image directly on the screen as an always-on-top transparent window: no frame, shadow or background, so transparent pixels show the desktop. Entering borderless keeps the image at its current on-screen size and zoom (the window wraps the displayed image instead of expanding to the screen). The window always matches the scaled image: zooming (wheel at cursor, `+`/`-`, double click) scales the image and its window together, `0` fits within the original window's viewer area around the current center, dragging moves the pinned image, and switching images re-fits within that same area. Only the filename, zoom percentage and exit button appear on pointer activity and auto-hide after 3 seconds; source pixels (including any baked borders) are kept as-is, and F11 is inactive while borderless.
 - Settings live in `%APPDATA%\lumen\settings.json` (UI font, canvas color, default zoom, fit upscaling, preload, animation autoplay, memory cache budget, window bounds).
 - Thumbnails are cached in `%LOCALAPPDATA%\lumen\thumbs`; settings → 性能 can clear the cache.
 - Settings → 文件关联 can register/unregister Lumen under Explorer's "Open with" entries (HKCU only).

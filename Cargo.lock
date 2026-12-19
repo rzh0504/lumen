@@ -2541,6 +2541,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "interprocess",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows 0.62.2",

@@ -103,6 +103,27 @@ pub fn clamp_pan(
     }
 }
 
+/// Chooses a borderless window size around an image, expressed in logical
+/// pixels. Small images stay at their native size, large ones shrink to fit
+/// `max`, and tiny ones grow to at least `min`, always preserving aspect ratio
+/// and staying within `max`.
+pub fn frame_size(native: SizeF, max: SizeF, min: SizeF) -> SizeF {
+    if native.width <= 0.0 || native.height <= 0.0 || max.width <= 0.0 || max.height <= 0.0 {
+        return native;
+    }
+    let fit = (max.width / native.width).min(max.height / native.height);
+    let mut scale = fit.min(1.0);
+    let min_w = min.width.min(max.width).max(1.0);
+    let min_h = min.height.min(max.height).max(1.0);
+    let min_scale = (min_w / native.width).max(min_h / native.height);
+    if min_scale > scale {
+        scale = min_scale.min(fit);
+    }
+    let width = (native.width * scale).max(1.0).min(max.width);
+    let height = (native.height * scale).max(1.0).min(max.height);
+    SizeF { width, height }
+}
+
 pub fn resolve(
     state: ViewState,
     viewport: SizeF,
@@ -228,6 +249,67 @@ mod tests {
         let pan = clamp_pan(PointF { x: 900.0, y: -900.0 }, 1.0, VIEWPORT, large, 1.0);
         assert!(close(pan.x, 500.0));
         assert!(close(pan.y, -400.0));
+    }
+
+    const WORK_AREA: SizeF = SizeF {
+        width: 1920.0,
+        height: 1032.0,
+    };
+    const MIN_WINDOW: SizeF = SizeF {
+        width: 160.0,
+        height: 120.0,
+    };
+
+    fn close_size(a: SizeF, b: SizeF) -> bool {
+        close(a.width, b.width) && close(a.height, b.height)
+    }
+
+    #[test]
+    fn frame_size_keeps_small_images_at_native_size() {
+        let native = SizeF {
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(frame_size(native, WORK_AREA, MIN_WINDOW), native);
+    }
+
+    #[test]
+    fn frame_size_shrinks_large_images_to_work_area() {
+        let native = SizeF {
+            width: 3840.0,
+            height: 2160.0,
+        };
+        let fitted = frame_size(native, WORK_AREA, MIN_WINDOW);
+        assert!(close(fitted.height, 1032.0));
+        assert!(close(fitted.width / fitted.height, 16.0 / 9.0));
+    }
+
+    #[test]
+    fn frame_size_grows_tiny_images_to_minimum() {
+        let tiny = SizeF {
+            width: 200.0,
+            height: 100.0,
+        };
+        let grown = frame_size(tiny, WORK_AREA, MIN_WINDOW);
+        assert!(close_size(
+            grown,
+            SizeF {
+                width: 240.0,
+                height: 120.0,
+            }
+        ));
+    }
+
+    #[test]
+    fn frame_size_never_exceeds_work_area_for_extreme_aspect() {
+        let panorama = SizeF {
+            width: 5000.0,
+            height: 50.0,
+        };
+        let fitted = frame_size(panorama, WORK_AREA, MIN_WINDOW);
+        assert!(fitted.width <= WORK_AREA.width + 0.01);
+        assert!(fitted.height <= WORK_AREA.height + 0.01);
+        assert!(close(fitted.width / fitted.height, 100.0));
     }
 
     #[test]
