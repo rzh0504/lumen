@@ -8,7 +8,7 @@ Windows-first image viewer built with [GPUI](https://github.com/zed-industries/g
 cargo run --release -- path/to/image.jpg
 ```
 
-Supported formats: JPEG, PNG, WebP, GIF, BMP, ICO, TIFF, SVG.
+Supported formats: JPEG, PNG, WebP, GIF, BMP, ICO, TIFF, SVG, WebM (Windows Media Foundation).
 
 ## Shortcuts
 
@@ -32,3 +32,6 @@ Launching `lumen` again forwards the file to the running window.
 - Hover reveals the top info pill, filmstrip and `⋯` menu; they hide after 2.5s of idle mouse.
 - Thumbnails are cached in `%LOCALAPPDATA%\lumen\thumbs`.
 - The `⋯` menu can register/unregister Lumen under Explorer's "Open with" entries (HKCU only).
+- GIF / WebP / APNG animations play automatically (animations over 256 MB decode budgets fall back to the first frame).
+- SVG is rasterized to a 1024–4096 px long side so zooming stays sharp.
+- Images above 64 megapixels are decoded downscaled (oversized JPEGs via reduced-IDCT); the info pill shows `已降采样 原尺寸`.

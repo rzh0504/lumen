@@ -1,0 +1,202 @@
+use std::path::Path;
+
+use anyhow::{Result, bail};
+
+use super::decode::RasterImage;
+
+/// WebM is decoded through Windows Media Foundation (requires the Web Media Extensions).
+pub fn decode_frames(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+    #[cfg(windows)]
+    {
+        imp::decode_frames(path, max_frames)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, max_frames);
+        bail!("WebM 解码仅支持 Windows")
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::path::Path;
+
+    use windows::Win32::Media::MediaFoundation::{
+        IMFAttributes, IMFMediaType, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MFMediaType_Video,
+        MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
+        MFVideoFormat_RGB32, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::core::{HSTRING, PCWSTR};
+
+    const MAX_WEBM_FRAMES: usize = 1200;
+    const MAX_WEBM_BYTES: usize = 256 * 1024 * 1024;
+
+    pub fn decode_frames(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let result = decode_with_mf(path, max_frames);
+        if com_initialized {
+            unsafe { CoUninitialize() };
+        }
+        result
+    }
+
+    fn decode_with_mf(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)
+                .map_err(|err| anyhow::anyhow!("Media Foundation 初始化失败：{err}"))?;
+        }
+        let result = decode_inner(path, max_frames);
+        unsafe {
+            let _ = MFShutdown();
+        }
+        result
+    }
+
+    fn decode_inner(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+        let max_frames = max_frames.clamp(1, MAX_WEBM_FRAMES);
+        unsafe {
+            let mut attributes: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attributes, 1)?;
+            let attributes =
+                attributes.ok_or_else(|| anyhow::anyhow!("无法创建 Media Foundation 属性"))?;
+            let _ = attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+
+            let url = HSTRING::from(path.to_string_lossy().into_owned());
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromURL(PCWSTR::from_raw(url.as_ptr()), &attributes)
+                    .map_err(|err| anyhow::anyhow!("无法打开 WebM（可能缺少 Web 媒体扩展）：{err}"))?;
+            let _ = reader.SetStreamSelection(
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                false,
+            );
+
+            let media_type: IMFMediaType = MFCreateMediaType()?;
+            media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            media_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &media_type,
+                )
+                .map_err(|err| anyhow::anyhow!("WebM 解码初始化失败：{err}"))?;
+
+            let output_type =
+                reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?;
+            let frame_size = output_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let width = (frame_size >> 32) as u32;
+            let height = (frame_size & 0xFFFF_FFFF) as u32;
+            if width == 0 || height == 0 {
+                bail!("WebM 视频尺寸无效");
+            }
+            let frame_bytes = width as usize * height as usize * 4;
+            if frame_bytes > MAX_WEBM_BYTES {
+                bail!("WebM 单帧过大（{width}×{height}）");
+            }
+            let delay_ms = output_type
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .ok()
+                .and_then(|rate| {
+                    let numer = (rate >> 32) as u32;
+                    let denom = rate as u32;
+                    (numer > 0 && denom > 0)
+                        .then(|| ((1000u64 * denom as u64) / numer as u64).clamp(20, 1000) as u32)
+                })
+                .unwrap_or(33);
+            let stride = output_type
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|value| value as i32)
+                .unwrap_or(width as i32 * 4);
+            let row_bytes = width as usize * 4;
+            let row_pitch = stride.unsigned_abs() as usize;
+            if row_pitch < row_bytes {
+                bail!("WebM 输出步长无效");
+            }
+            let required_len = row_pitch * (height as usize - 1) + row_bytes;
+
+            let mut frames: Vec<(RasterImage, u32)> = Vec::new();
+            let mut total_bytes = 0usize;
+            let mut last_timestamp: Option<i64> = None;
+            while frames.len() < max_frames {
+                let mut actual_stream = 0u32;
+                let mut flags = 0u32;
+                let mut timestamp = 0i64;
+                let mut sample = None;
+                reader
+                    .ReadSample(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        0,
+                        Some(&mut actual_stream),
+                        Some(&mut flags),
+                        Some(&mut timestamp),
+                        Some(&mut sample),
+                    )
+                    .map_err(|err| anyhow::anyhow!("读取 WebM 帧失败：{err}"))?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+                let Some(sample) = sample else {
+                    continue;
+                };
+                let mut frame_delay = delay_ms;
+                if let Ok(duration) = sample.GetSampleDuration()
+                    && duration > 0
+                {
+                    frame_delay = ((duration as u64 + 5_000) / 10_000).clamp(20, 1000) as u32;
+                } else if let Some(previous) = last_timestamp
+                    && timestamp > previous
+                {
+                    frame_delay = (((timestamp - previous) as u64) / 10_000).clamp(20, 1000) as u32;
+                }
+                if timestamp >= 0 {
+                    last_timestamp = Some(timestamp);
+                }
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut current_len = 0u32;
+                buffer.Lock(&mut data_ptr, None, Some(&mut current_len))?;
+                let frame = (|| -> Result<RasterImage> {
+                    if data_ptr.is_null() || (current_len as usize) < required_len {
+                        bail!("WebM 帧缓冲区过小");
+                    }
+                    let data = std::slice::from_raw_parts(data_ptr, required_len);
+                    // Positive stride is top-down; negative stride is bottom-up.
+                    let bottom_up = stride < 0;
+                    let mut bgra = vec![0u8; frame_bytes];
+                    for y in 0..height as usize {
+                        let src_row = if bottom_up {
+                            height as usize - 1 - y
+                        } else {
+                            y
+                        };
+                        let src = src_row * row_pitch;
+                        let dst = y * row_bytes;
+                        bgra[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+                        for pixel in bgra[dst..dst + row_bytes].as_chunks_mut::<4>().0 {
+                            pixel[3] = 255;
+                        }
+                    }
+                    Ok(RasterImage {
+                        width,
+                        height,
+                        bgra,
+                        downsampled_from: None,
+                    })
+                })();
+                let _ = buffer.Unlock();
+                let image = frame?;
+                if !frames.is_empty() && total_bytes + frame_bytes > MAX_WEBM_BYTES {
+                    break;
+                }
+                total_bytes += frame_bytes;
+                frames.push((image, frame_delay));
+            }
+            Ok(frames)
+        }
+    }
+}

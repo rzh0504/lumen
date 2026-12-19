@@ -2541,7 +2541,9 @@ dependencies = [
  "gpui_platform",
  "image",
  "interprocess",
+ "windows 0.62.2",
  "winreg",
+ "zune-jpeg",
 ]
 
 [[package]]

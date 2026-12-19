@@ -3,3 +3,4 @@ pub mod formats;
 pub mod scan;
 pub mod thumbs;
 pub mod view;
+pub mod webm;

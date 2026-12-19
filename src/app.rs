@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, ExternalPaths, FocusHandle,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions,
-    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, StyledImage,
-    SvgRenderer, Window, actions, canvas, div, img, point, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent,
+    Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SvgRenderer, Window, actions,
+    canvas, div, point, prelude::*, px, rgb, size,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::thumbs;
@@ -52,20 +52,31 @@ const ZOOM_KEY_FACTOR: f32 = 1.25;
 const CHROME_HIDE_DELAY: Duration = Duration::from_millis(2500);
 const FILMSTRIP_WINDOW: usize = 9;
 const THUMB_WORKERS: usize = 2;
+const SVG_MIN_LONG_SIDE: u32 = 1024;
+const SVG_MAX_LONG_SIDE: u32 = 4096;
 
 struct Displayed {
     path: PathBuf,
     image: Arc<RenderImage>,
     width: u32,
     height: u32,
+    downsampled_from: Option<(u32, u32)>,
 }
 
 struct CacheEntry {
     image: Arc<RenderImage>,
     width: u32,
     height: u32,
+    downsampled_from: Option<(u32, u32)>,
     bytes: usize,
     last_used: u64,
+}
+
+struct CachedImage {
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+    downsampled_from: Option<(u32, u32)>,
 }
 
 struct DragState {
@@ -94,6 +105,8 @@ pub struct LumenApp {
     zoom: ZoomMode,
     pan: PointF,
     drag: Option<DragState>,
+    anim_frame: usize,
+    anim_generation: u64,
     chrome_visible: bool,
     chrome_hovered: bool,
     last_activity: Instant,
@@ -133,6 +146,8 @@ impl LumenApp {
             zoom: ZoomMode::Fit,
             pan: PointF::default(),
             drag: None,
+            anim_frame: 0,
+            anim_generation: 0,
             chrome_visible: false,
             chrome_hovered: false,
             last_activity: Instant::now(),
@@ -416,8 +431,15 @@ impl LumenApp {
         self.notice = None;
         self.ensure_visible_thumbs(cx);
         self.note_activity(cx);
-        if let Some((image, width, height)) = self.cache_get(&path) {
-            self.apply_displayed(path, image, width, height, cx);
+        if let Some(cached) = self.cache_get(&path) {
+            self.apply_displayed(
+                path,
+                cached.image,
+                cached.width,
+                cached.height,
+                cached.downsampled_from,
+                cx,
+            );
         } else {
             self.request_decode(path, cx);
         }
@@ -482,10 +504,18 @@ impl LumenApp {
                 image,
                 width,
                 height,
+                downsampled_from,
             }) => {
-                self.cache_insert(path.clone(), image.clone(), width, height, cx);
+                self.cache_insert(
+                    path.clone(),
+                    image.clone(),
+                    width,
+                    height,
+                    downsampled_from,
+                    cx,
+                );
                 if is_target {
-                    self.apply_displayed(path, image, width, height, cx);
+                    self.apply_displayed(path, image, width, height, downsampled_from, cx);
                 }
             }
             Err(err) => {
@@ -512,6 +542,7 @@ impl LumenApp {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
+        downsampled_from: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
         let same = self
@@ -524,17 +555,76 @@ impl LumenApp {
                 image,
                 width,
                 height,
+                downsampled_from,
             });
             self.zoom = ZoomMode::Fit;
             self.pan = PointF::default();
             self.drag = None;
             self.notice = None;
+            self.anim_frame = 0;
+            self.anim_generation += 1;
+            self.start_animation(cx);
             self.evict_cache(cx);
         }
         self.preload_neighbors(cx);
         self.ensure_visible_thumbs(cx);
         self.note_activity(cx);
         cx.notify();
+    }
+
+    fn start_animation(&mut self, cx: &mut Context<Self>) {
+        let frame_count = self
+            .displayed
+            .as_ref()
+            .map(|displayed| displayed.image.frame_count())
+            .unwrap_or(0);
+        if frame_count <= 1 {
+            return;
+        }
+        let generation = self.anim_generation;
+        cx.spawn(async move |this, cx| loop {
+            let delay = match this.update(cx, |this, _cx| {
+                if this.anim_generation != generation {
+                    return None;
+                }
+                let displayed = this.displayed.as_ref()?;
+                let count = displayed.image.frame_count();
+                if count <= 1 {
+                    return None;
+                }
+                let frame = this.anim_frame % count;
+                let (numer, denom) = displayed.image.delay(frame).numer_denom_ms();
+                let millis = if denom == 0 {
+                    100
+                } else {
+                    (numer as u64 / denom as u64).max(20)
+                };
+                Some(Duration::from_millis(millis))
+            }) {
+                Ok(Some(delay)) => delay,
+                _ => break,
+            };
+            cx.background_executor().timer(delay).await;
+            let advanced = this.update(cx, |this, cx| {
+                if this.anim_generation != generation {
+                    return false;
+                }
+                let Some(displayed) = this.displayed.as_ref() else {
+                    return false;
+                };
+                let count = displayed.image.frame_count();
+                if count <= 1 {
+                    return false;
+                }
+                this.anim_frame = (this.anim_frame + 1) % count;
+                cx.notify();
+                true
+            });
+            if !matches!(advanced, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn preload_neighbors(&mut self, cx: &mut Context<Self>) {
@@ -559,12 +649,17 @@ impl LumenApp {
         }
     }
 
-    fn cache_get(&mut self, path: &Path) -> Option<(Arc<RenderImage>, u32, u32)> {
+    fn cache_get(&mut self, path: &Path) -> Option<CachedImage> {
         self.cache_tick += 1;
         let tick = self.cache_tick;
         let entry = self.cache.get_mut(path)?;
         entry.last_used = tick;
-        Some((entry.image.clone(), entry.width, entry.height))
+        Some(CachedImage {
+            image: entry.image.clone(),
+            width: entry.width,
+            height: entry.height,
+            downsampled_from: entry.downsampled_from,
+        })
     }
 
     fn cache_insert(
@@ -573,9 +668,11 @@ impl LumenApp {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
+        downsampled_from: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
-        let bytes = width as usize * height as usize * 4;
+        let bytes =
+            width as usize * height as usize * 4 * image.frame_count().max(1);
         if let Some(old) = self.cache.remove(&path) {
             self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
             cx.drop_image(old.image, None);
@@ -587,6 +684,7 @@ impl LumenApp {
                 image,
                 width,
                 height,
+                downsampled_from,
                 bytes,
                 last_used: self.cache_tick,
             },
@@ -977,20 +1075,68 @@ struct LoadedImage {
     image: Arc<RenderImage>,
     width: u32,
     height: u32,
+    downsampled_from: Option<(u32, u32)>,
 }
 
 fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
-    let decoded = decode::decode_file(path)?;
-    let image = match decoded {
-        DecodedFile::Raster(raster) => raster_to_render_image(raster)?,
-        DecodedFile::Svg(bytes) => svg_renderer.render_single_frame(&bytes, 1.0)?,
-    };
-    let size = image.size(0);
-    Ok(LoadedImage {
-        image,
-        width: size.width.0 as u32,
-        height: size.height.0 as u32,
-    })
+    match decode::decode_file(path)? {
+        DecodedFile::Raster(raster) => {
+            let downsampled_from = raster.downsampled_from;
+            let width = raster.width;
+            let height = raster.height;
+            Ok(LoadedImage {
+                image: raster_to_render_image(raster)?,
+                width,
+                height,
+                downsampled_from,
+            })
+        }
+        DecodedFile::Animation(animation) => {
+            let first = animation.frames.first().context("动画没有帧")?;
+            let width = first.image.width;
+            let height = first.image.height;
+            let mut frames = Vec::with_capacity(animation.frames.len());
+            for frame in animation.frames {
+                let buffer =
+                    image::RgbaImage::from_raw(frame.image.width, frame.image.height, frame.image.bgra)
+                        .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
+                frames.push(image::Frame::from_parts(
+                    buffer,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(frame.delay_ms, 1),
+                ));
+            }
+            Ok(LoadedImage {
+                image: Arc::new(RenderImage::new(frames)),
+                width,
+                height,
+                downsampled_from: None,
+            })
+        }
+        DecodedFile::Svg(bytes) => {
+            let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
+            let size = image.size(0);
+            let longest = (size.width.0.max(0) as u32).max(size.height.0.max(0) as u32);
+            let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
+                SVG_MIN_LONG_SIDE as f32 / longest as f32
+            } else if longest > SVG_MAX_LONG_SIDE {
+                SVG_MAX_LONG_SIDE as f32 / longest as f32
+            } else {
+                1.0
+            };
+            if (scale - 1.0).abs() > f32::EPSILON {
+                image = svg_renderer.render_single_frame(&bytes, scale)?;
+            }
+            let size = image.size(0);
+            Ok(LoadedImage {
+                image,
+                width: size.width.0.max(0) as u32,
+                height: size.height.0.max(0) as u32,
+                downsampled_from: None,
+            })
+        }
+    }
 }
 
 fn load_thumbnail(path: &Path, svg_renderer: SvgRenderer, cache_dir: &Path) -> Result<Arc<RenderImage>> {
@@ -1003,12 +1149,13 @@ fn load_thumbnail(path: &Path, svg_renderer: SvgRenderer, cache_dir: &Path) -> R
             width,
             height,
             bgra,
+            downsampled_from: None,
         })
     {
         return Ok(image);
     }
 
-    let decoded = decode::decode_file(path)?;
+    let decoded = decode::decode_still_file(path)?;
     let raster = match decoded {
         DecodedFile::Raster(raster) => raster,
         DecodedFile::Svg(bytes) => {
@@ -1027,8 +1174,10 @@ fn load_thumbnail(path: &Path, svg_renderer: SvgRenderer, cache_dir: &Path) -> R
                 width,
                 height,
                 bgra,
+                downsampled_from: None,
             }
         }
+        DecodedFile::Animation(_) => anyhow::bail!("缩略图只解码首帧"),
     };
     let thumb = thumbs::resize_bgra(
         &raster.bgra,
@@ -1061,6 +1210,40 @@ fn viewport_size(window: &Window) -> SizeF {
         width: f32::from(viewport.width),
         height: f32::from(viewport.height),
     }
+}
+
+fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let image_size = image.size(0);
+            let image_width = image_size.width.0.max(1) as f32;
+            let image_height = image_size.height.0.max(1) as f32;
+            let box_width = f32::from(bounds.size.width);
+            let box_height = f32::from(bounds.size.height);
+            let scale = (box_width / image_width).min(box_height / image_height);
+            let width = image_width * scale;
+            let height = image_height * scale;
+            let image_bounds = Bounds {
+                origin: point(
+                    bounds.origin.x + px((box_width - width) / 2.0),
+                    bounds.origin.y + px((box_height - height) / 2.0),
+                ),
+                size: size(px(width), px(height)),
+            };
+            let corner_radius = px(6.);
+            let corners = Corners {
+                top_left: corner_radius,
+                top_right: corner_radius,
+                bottom_right: corner_radius,
+                bottom_left: corner_radius,
+            };
+            let _ = window.paint_image(bounds, image_bounds, corners, image, 0, false);
+        },
+    )
+    .w(px(72.))
+    .h(px(48.))
+    .into_any_element()
 }
 
 fn empty_state(title: String, hint: Option<&str>, title_color: u32) -> Div {
@@ -1110,6 +1293,12 @@ impl Render for LumenApp {
                 CursorStyle::Arrow
             };
             let image = displayed.image.clone();
+            let frame_count = displayed.image.frame_count();
+            let frame_index = if frame_count > 1 {
+                self.anim_frame % frame_count
+            } else {
+                0
+            };
 
             div()
                 .id("lumen-viewer")
@@ -1147,7 +1336,7 @@ impl Render for LumenApp {
                                 image_bounds,
                                 Corners::default(),
                                 image,
-                                0,
+                                frame_index,
                                 false,
                             );
                         },
@@ -1168,7 +1357,7 @@ impl Render for LumenApp {
         } else {
             empty_state(
                 "把图片或 SVG 拖到这里".into(),
-                Some("或按 Ctrl+O 打开文件 · 支持 JPEG / PNG / WebP / GIF / BMP / ICO / TIFF / SVG"),
+                Some("或按 Ctrl+O 打开文件 · 支持 JPEG / PNG / WebP / GIF / BMP / ICO / TIFF / SVG / WebM"),
                 TEXT,
             )
             .into_any_element()
@@ -1235,6 +1424,9 @@ impl Render for LumenApp {
                 meta.push(format!("{} / {}", self.index + 1, self.entries.len()));
             }
             meta.push(format!("{} × {}", displayed.width, displayed.height));
+            if let Some((source_width, source_height)) = displayed.downsampled_from {
+                meta.push(format!("已降采样 {source_width}×{source_height}"));
+            }
             let image_size = SizeF {
                 width: displayed.width as f32,
                 height: displayed.height as f32,
@@ -1416,12 +1608,7 @@ impl Render for LumenApp {
                         let path = &self.entries[i];
                         let is_current = i == self.index;
                         let content = match self.thumbs.get(path) {
-                            Some(image) => img(image.clone())
-                                .w(px(72.))
-                                .h(px(48.))
-                                .object_fit(ObjectFit::Cover)
-                                .rounded(px(6.))
-                                .into_any_element(),
+                            Some(image) => thumbnail_element(image.clone()),
                             None => div()
                                 .w(px(72.))
                                 .h(px(48.))

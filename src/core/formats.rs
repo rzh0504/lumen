@@ -1,7 +1,7 @@
 use std::path::Path;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "tif", "tiff", "svg",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "tif", "tiff", "svg", "webm",
 ];
 
 pub fn is_supported_path(path: &Path) -> bool {
@@ -10,6 +10,10 @@ pub fn is_supported_path(path: &Path) -> bool {
 
 pub fn is_svg(path: &Path) -> bool {
     extension(path).is_some_and(|ext| ext == "svg")
+}
+
+pub fn is_webm(path: &Path) -> bool {
+    extension(path).is_some_and(|ext| ext == "webm")
 }
 
 fn extension(path: &Path) -> Option<String> {

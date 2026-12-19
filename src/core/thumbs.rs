@@ -112,6 +112,7 @@ pub fn resize_bgra(
             width,
             height,
             bgra: bgra.to_vec(),
+            downsampled_from: None,
         });
     }
     let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra.to_vec())
@@ -121,6 +122,7 @@ pub fn resize_bgra(
         width: target_width,
         height: target_height,
         bgra: resized.into_raw(),
+        downsampled_from: None,
     })
 }
 
