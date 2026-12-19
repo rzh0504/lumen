@@ -17,6 +17,7 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
     "webp",
 ] }
+interprocess = "2.4"
 
 [profile.release]
 lto = "thin"
