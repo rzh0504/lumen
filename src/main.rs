@@ -1,4 +1,5 @@
 mod app;
+mod associations;
 mod single_instance;
 
 use std::path::PathBuf;
@@ -27,6 +28,8 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-o", app::OpenFile, None),
+            KeyBinding::new("ctrl-shift-o", app::OpenFolder, None),
+            KeyBinding::new("escape", app::CloseMenu, None),
             KeyBinding::new("left", app::PrevImage, None),
             KeyBinding::new("up", app::PrevImage, None),
             KeyBinding::new("pageup", app::PrevImage, None),

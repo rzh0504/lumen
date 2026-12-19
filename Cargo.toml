@@ -19,6 +19,9 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 interprocess = "2.4"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [profile.release]
 lto = "thin"
 strip = true

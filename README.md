@@ -15,6 +15,7 @@ Supported formats: JPEG, PNG, WebP, GIF, BMP, ICO, TIFF, SVG.
 | Key | Action |
 | --- | --- |
 | `Ctrl+O` | Open file |
+| `Ctrl+Shift+O` | Open folder |
 | `Left` / `Right` / `Up` / `Down` / `Space` | Previous / next image |
 | `Home` / `End` | First / last image |
 | `0` | Fit to window |
@@ -25,3 +26,9 @@ Supported formats: JPEG, PNG, WebP, GIF, BMP, ICO, TIFF, SVG.
 | Double click | Toggle fit / 100% |
 
 Launching `lumen` again forwards the file to the running window.
+
+## Notes
+
+- Hover reveals the top info pill, filmstrip and `⋯` menu; they hide after 2.5s of idle mouse.
+- Thumbnails are cached in `%LOCALAPPDATA%\lumen\thumbs`.
+- The `⋯` menu can register/unregister Lumen under Explorer's "Open with" entries (HKCU only).

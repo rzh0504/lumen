@@ -2541,6 +2541,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "interprocess",
+ "winreg",
 ]
 
 [[package]]

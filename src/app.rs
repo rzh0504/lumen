@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    Bounds, Context, Corners, CursorStyle, Div, ExternalPaths, FocusHandle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point,
-    Render, RenderImage, ScrollDelta, ScrollEvent, SvgRenderer, Window, actions, canvas, div,
-    point, prelude::*, px, rgb, size,
+    AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, ExternalPaths, FocusHandle,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions,
+    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, StyledImage,
+    SvgRenderer, Window, actions, canvas, div, img, point, prelude::*, px, rgb, size,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
+use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
 use lumen::core::{formats, scan};
 
@@ -20,6 +22,8 @@ actions!(
     lumen,
     [
         OpenFile,
+        OpenFolder,
+        CloseMenu,
         PrevImage,
         NextImage,
         FirstImage,
@@ -35,10 +39,19 @@ const CANVAS: u32 = 0x0E0F11;
 const TEXT: u32 = 0xE7E9EC;
 const TEXT_MUTED: u32 = 0x878D96;
 const TEXT_NOTICE: u32 = 0xE09494;
-const HUD_BG: u32 = 0x1A1C20;
+const TEXT_SUCCESS: u32 = 0x9BD3A8;
+const PILL_BG: u32 = 0x17191D;
+const PILL_BORDER: u32 = 0x262A31;
+const MENU_BG: u32 = 0x1B1E23;
+const HOVER_BG: u32 = 0x272B33;
+const THUMB_PLACEHOLDER: u32 = 0x23262B;
+const THUMB_RING: u32 = 0xD7DBE1;
 
 const CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const ZOOM_KEY_FACTOR: f32 = 1.25;
+const CHROME_HIDE_DELAY: Duration = Duration::from_millis(2500);
+const FILMSTRIP_WINDOW: usize = 9;
+const THUMB_WORKERS: usize = 2;
 
 struct Displayed {
     path: PathBuf,
@@ -60,6 +73,11 @@ struct DragState {
     start_pan: PointF,
 }
 
+struct Notice {
+    message: String,
+    error: bool,
+}
+
 pub struct LumenApp {
     focus_handle: FocusHandle,
     entries: Vec<PathBuf>,
@@ -72,10 +90,22 @@ pub struct LumenApp {
     cache_tick: u64,
     in_flight: HashSet<PathBuf>,
     open_generation: u64,
-    notice: Option<String>,
+    notice: Option<Notice>,
     zoom: ZoomMode,
     pan: PointF,
     drag: Option<DragState>,
+    chrome_visible: bool,
+    chrome_hovered: bool,
+    last_activity: Instant,
+    hide_task_running: bool,
+    menu_open: bool,
+    thumbs: HashMap<PathBuf, Arc<RenderImage>>,
+    thumb_failed: HashSet<PathBuf>,
+    thumb_requested: HashSet<PathBuf>,
+    thumb_queue: VecDeque<PathBuf>,
+    thumbs_in_flight: usize,
+    thumbs_generation: u64,
+    thumb_cache_dir: PathBuf,
 }
 
 impl LumenApp {
@@ -103,6 +133,18 @@ impl LumenApp {
             zoom: ZoomMode::Fit,
             pan: PointF::default(),
             drag: None,
+            chrome_visible: false,
+            chrome_hovered: false,
+            last_activity: Instant::now(),
+            hide_task_running: false,
+            menu_open: false,
+            thumbs: HashMap::new(),
+            thumb_failed: HashSet::new(),
+            thumb_requested: HashSet::new(),
+            thumb_queue: VecDeque::new(),
+            thumbs_in_flight: 0,
+            thumbs_generation: 0,
+            thumb_cache_dir: thumbs::default_cache_dir(),
         };
         if let Some(server) = server {
             app.listen_for_instances(server, window, cx);
@@ -133,7 +175,7 @@ impl LumenApp {
                     window.activate_window();
                     for batch in batches {
                         if let Some(path) = batch.into_iter().next() {
-                            this.open_path(path, cx);
+                            this.open_any_path(path, cx);
                         }
                     }
                 });
@@ -145,7 +187,36 @@ impl LumenApp {
         .detach();
     }
 
-    fn open_file(&mut self, _: &OpenFile, _window: &mut Window, cx: &mut Context<Self>) {
+    // ----- notices -----
+
+    fn set_error_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            message,
+            error: true,
+        });
+        cx.notify();
+    }
+
+    fn set_info_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            message,
+            error: false,
+        });
+        self.note_activity(cx);
+        cx.notify();
+    }
+
+    fn restore_target_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        self.target = self
+            .displayed
+            .as_ref()
+            .map(|displayed| displayed.path.clone());
+        self.set_error_notice(message, cx);
+    }
+
+    // ----- open / drop -----
+
+    fn pick_file(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -161,12 +232,49 @@ impl LumenApp {
             Ok(Ok(None)) | Err(_) => {}
             Ok(Err(err)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(format!("打开文件对话框失败：{err}"));
-                    cx.notify();
+                    this.set_error_notice(format!("打开文件对话框失败：{err}"), cx);
                 });
             }
         })
         .detach();
+    }
+
+    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.open_folder(path, cx));
+                }
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error_notice(format!("打开文件夹对话框失败：{err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_open_file(&mut self, _: &OpenFile, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_file(cx);
+    }
+
+    fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(cx);
+    }
+
+    fn on_close_menu(&mut self, _: &CloseMenu, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+        }
     }
 
     fn on_drop_paths(
@@ -178,28 +286,31 @@ impl LumenApp {
         let Some(path) = paths.paths().first().cloned() else {
             return;
         };
-        self.open_path(path, cx);
+        self.open_any_path(path, cx);
+    }
+
+    fn open_any_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_dir() {
+            self.open_folder(path, cx);
+        } else {
+            self.open_path(path, cx);
+        }
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_dir() {
-            self.notice = Some(format!(
-                "暂不支持直接打开文件夹：{}",
-                display_name(&path)
-            ));
-            cx.notify();
+            self.open_folder(path, cx);
             return;
         }
         let name = display_name(&path);
         if !formats::is_supported_path(&path) {
-            self.notice = Some(format!("不支持的格式：{name}"));
-            cx.notify();
+            self.set_error_notice(format!("不支持的格式：{name}"), cx);
             return;
         }
         let Some(dir) = path.parent().map(Path::to_path_buf) else {
-            self.notice = Some(format!("无法定位文件所在文件夹：{name}"));
-            cx.notify();
+            self.set_error_notice(format!("无法定位文件所在文件夹：{name}"), cx);
             return;
         };
         if self.dir.as_deref() == Some(dir.as_path())
@@ -228,6 +339,7 @@ impl LumenApp {
                         let found = entries.iter().position(|entry| entry == &path);
                         this.entries = entries;
                         this.dir = Some(dir);
+                        this.reset_thumbs();
                         if let Some(index) = found {
                             this.show_index(index, cx);
                         } else {
@@ -238,23 +350,60 @@ impl LumenApp {
                         }
                     }
                     Err(err) => {
-                        this.restore_target_after_failure(
-                            format!("读取文件夹失败：{err:#}"),
-                            cx,
-                        );
+                        this.restore_target_after_failure(format!("读取文件夹失败：{err:#}"), cx);
                     }
                 }
             });
         })
         .detach();
+        if self.displayed.is_some() {
+            self.note_activity(cx);
+        }
         cx.notify();
     }
 
-    fn restore_target_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
-        self.target = self.displayed.as_ref().map(|displayed| displayed.path.clone());
-        self.notice = Some(message);
+    fn open_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        self.open_generation += 1;
+        let generation = self.open_generation;
+        self.notice = None;
+        let scan_dir = dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { scan::list_images_in_dir(&scan_dir) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.open_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(entries) if entries.is_empty() => {
+                        this.restore_target_after_failure(
+                            format!("文件夹里没有支持的图片：{}", display_name(&dir)),
+                            cx,
+                        );
+                    }
+                    Ok(entries) => {
+                        this.dir = Some(dir);
+                        this.entries = entries;
+                        this.reset_thumbs();
+                        this.show_index(0, cx);
+                    }
+                    Err(err) => {
+                        this.restore_target_after_failure(format!("读取文件夹失败：{err:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+        if self.displayed.is_some() {
+            self.note_activity(cx);
+        }
         cx.notify();
     }
+
+    // ----- navigation -----
 
     fn show_index(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.entries.is_empty() {
@@ -265,6 +414,8 @@ impl LumenApp {
         self.index = index;
         self.target = Some(path.clone());
         self.notice = None;
+        self.ensure_visible_thumbs(cx);
+        self.note_activity(cx);
         if let Some((image, width, height)) = self.cache_get(&path) {
             self.apply_displayed(path, image, width, height, cx);
         } else {
@@ -303,6 +454,8 @@ impl LumenApp {
             self.show_index(self.entries.len() - 1, cx);
         }
     }
+
+    // ----- image decoding -----
 
     fn request_decode(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !self.in_flight.insert(path.clone()) {
@@ -347,8 +500,7 @@ impl LumenApp {
                     } else {
                         self.target = None;
                     }
-                    self.notice = Some(message);
-                    cx.notify();
+                    self.set_error_notice(message, cx);
                 }
             }
         }
@@ -380,6 +532,8 @@ impl LumenApp {
             self.evict_cache(cx);
         }
         self.preload_neighbors(cx);
+        self.ensure_visible_thumbs(cx);
+        self.note_activity(cx);
         cx.notify();
     }
 
@@ -460,6 +614,185 @@ impl LumenApp {
         }
     }
 
+    // ----- thumbnails -----
+
+    fn reset_thumbs(&mut self) {
+        self.thumbs_generation += 1;
+        self.thumbs.clear();
+        self.thumb_failed.clear();
+        self.thumb_requested.clear();
+        self.thumb_queue.clear();
+    }
+
+    fn filmstrip_range(&self) -> Range<usize> {
+        let len = self.entries.len();
+        if len == 0 {
+            return 0..0;
+        }
+        let start = if len <= FILMSTRIP_WINDOW {
+            0
+        } else {
+            self.index
+                .saturating_sub(FILMSTRIP_WINDOW / 2)
+                .min(len - FILMSTRIP_WINDOW)
+        };
+        start..(start + FILMSTRIP_WINDOW).min(len)
+    }
+
+    fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
+        let range = self.filmstrip_range();
+        if range.is_empty() {
+            return;
+        }
+        let center = self.index;
+        let mut order: Vec<usize> = range.collect();
+        order.sort_by_key(|&i| (i as isize - center as isize).unsigned_abs());
+        for i in order {
+            let path = self.entries[i].clone();
+            if self.thumbs.contains_key(&path)
+                || self.thumb_failed.contains(&path)
+                || !self.thumb_requested.insert(path.clone())
+            {
+                continue;
+            }
+            self.thumb_queue.push_back(path);
+        }
+        self.pump_thumb_queue(cx);
+    }
+
+    fn pump_thumb_queue(&mut self, cx: &mut Context<Self>) {
+        while self.thumbs_in_flight < THUMB_WORKERS {
+            let Some(path) = self.thumb_queue.pop_front() else {
+                break;
+            };
+            self.thumbs_in_flight += 1;
+            let generation = self.thumbs_generation;
+            let svg_renderer = cx.svg_renderer();
+            let cache_dir = self.thumb_cache_dir.clone();
+            let task_path = path.clone();
+            let loader = cx.background_executor().spawn(async move {
+                let result = load_thumbnail(&task_path, svg_renderer, &cache_dir);
+                (task_path, result)
+            });
+            cx.spawn(async move |this, cx| {
+                let (path, result) = loader.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.on_thumb_loaded(generation, path, result, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn on_thumb_loaded(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        result: Result<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.thumbs_in_flight = self.thumbs_in_flight.saturating_sub(1);
+        if generation == self.thumbs_generation {
+            self.thumb_requested.remove(&path);
+            match result {
+                Ok(image) => {
+                    self.thumbs.insert(path, image);
+                    cx.notify();
+                }
+                Err(_) => {
+                    self.thumb_failed.insert(path);
+                }
+            }
+        }
+        self.pump_thumb_queue(cx);
+    }
+
+    // ----- chrome visibility / menu -----
+
+    fn note_activity(&mut self, cx: &mut Context<Self>) {
+        if self.displayed.is_none() {
+            return;
+        }
+        self.last_activity = Instant::now();
+        if !self.chrome_visible {
+            self.chrome_visible = true;
+            cx.notify();
+        }
+        self.ensure_hide_task(cx);
+    }
+
+    fn ensure_hide_task(&mut self, cx: &mut Context<Self>) {
+        if self.hide_task_running {
+            return;
+        }
+        self.hide_task_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if this.menu_open || this.chrome_hovered {
+                        this.last_activity = Instant::now();
+                        return true;
+                    }
+                    if !this.chrome_visible {
+                        this.hide_task_running = false;
+                        return false;
+                    }
+                    if this.last_activity.elapsed() >= CHROME_HIDE_DELAY {
+                        this.chrome_visible = false;
+                        this.hide_task_running = false;
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_chrome_hover(&mut self, hovered: &bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome_hovered = *hovered;
+        if *hovered {
+            self.last_activity = Instant::now();
+            self.ensure_hide_task(cx);
+        }
+    }
+
+    fn on_menu_button(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = !self.menu_open;
+        self.chrome_visible = true;
+        self.last_activity = Instant::now();
+        self.ensure_hide_task(cx);
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        cx.notify();
+    }
+
+    fn register_associations(&mut self, cx: &mut Context<Self>) {
+        match crate::associations::register() {
+            Ok(()) => self.set_info_notice("已注册到资源管理器「打开方式」".into(), cx),
+            Err(err) => self.set_error_notice(format!("注册文件关联失败：{err:#}"), cx),
+        }
+    }
+
+    fn unregister_associations(&mut self, cx: &mut Context<Self>) {
+        match crate::associations::unregister() {
+            Ok(()) => self.set_info_notice("已取消文件关联注册".into(), cx),
+            Err(err) => self.set_error_notice(format!("取消文件关联注册失败：{err:#}"), cx),
+        }
+    }
+
+    // ----- zoom / pan -----
+
     fn view_state(&self) -> ViewState {
         ViewState {
             zoom: self.zoom,
@@ -503,6 +836,7 @@ impl LumenApp {
         let size = window.viewport_size();
         let center = point(size.width / 2.0, size.height / 2.0);
         if self.zoom_at_point(factor, center, window) {
+            self.note_activity(cx);
             cx.notify();
         }
     }
@@ -520,6 +854,7 @@ impl LumenApp {
             self.zoom = ZoomMode::Fit;
             self.pan = PointF::default();
             self.drag = None;
+            self.note_activity(cx);
             cx.notify();
         }
     }
@@ -529,14 +864,21 @@ impl LumenApp {
             self.zoom = ZoomMode::Fixed(1.0);
             self.pan = PointF::default();
             self.drag = None;
+            self.note_activity(cx);
             cx.notify();
         }
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+            return;
+        }
         if self.displayed.is_none() || event.button != MouseButton::Left {
             return;
         }
+        self.note_activity(cx);
         if event.click_count >= 2 {
             self.zoom = match self.zoom {
                 ZoomMode::Fit => ZoomMode::Fixed(1.0),
@@ -565,6 +907,7 @@ impl LumenApp {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_activity(cx);
         let Some(drag) = &self.drag else {
             return;
         };
@@ -616,6 +959,7 @@ impl LumenApp {
         }
         let factor = 1.15_f32.powf(steps);
         if self.zoom_at_point(factor, event.position, window) {
+            self.note_activity(cx);
             cx.notify();
         }
     }
@@ -623,43 +967,9 @@ impl LumenApp {
     fn on_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
         let factor = (1.0 + event.delta).clamp(0.1, 10.0);
         if self.zoom_at_point(factor, event.position, window) {
+            self.note_activity(cx);
             cx.notify();
         }
-    }
-
-    fn hud(&self, window: &Window) -> Option<(String, bool)> {
-        if let Some(notice) = &self.notice {
-            return Some((notice.clone(), true));
-        }
-        let displayed = self.displayed.as_ref()?;
-        let shown_path = self
-            .target
-            .as_deref()
-            .unwrap_or(displayed.path.as_path());
-        let mut parts = vec![display_name(shown_path)];
-        if !self.entries.is_empty() {
-            parts.push(format!("{} / {}", self.index + 1, self.entries.len()));
-        }
-        parts.push(format!("{} × {}", displayed.width, displayed.height));
-        let image_size = SizeF {
-            width: displayed.width as f32,
-            height: displayed.height as f32,
-        };
-        let scale = view::effective_scale(
-            self.view_state(),
-            viewport_size(window),
-            image_size,
-            window.scale_factor(),
-        );
-        parts.push(format!("{}%", (scale * 100.0).round() as i32));
-        if self
-            .target
-            .as_deref()
-            .is_some_and(|target| target != displayed.path.as_path())
-        {
-            parts.push("解码中…".into());
-        }
-        Some((parts.join(" · "), false))
     }
 }
 
@@ -683,6 +993,55 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
     })
 }
 
+fn load_thumbnail(path: &Path, svg_renderer: SvgRenderer, cache_dir: &Path) -> Result<Arc<RenderImage>> {
+    let meta = std::fs::metadata(path)?;
+    let key = thumbs::thumb_key(path, meta.modified().ok(), meta.len());
+    let cache_path = thumbs::cache_file(cache_dir, &key);
+    if let Ok(data) = std::fs::read(&cache_path)
+        && let Some((width, height, bgra)) = thumbs::decode_thumb(&data)
+        && let Ok(image) = raster_to_render_image(RasterImage {
+            width,
+            height,
+            bgra,
+        })
+    {
+        return Ok(image);
+    }
+
+    let decoded = decode::decode_file(path)?;
+    let raster = match decoded {
+        DecodedFile::Raster(raster) => raster,
+        DecodedFile::Svg(bytes) => {
+            let mut image = svg_renderer.render_single_frame(&bytes, 1.0)?;
+            let size = image.size(0);
+            let longest = (size.width.0.max(0) as u32).max(size.height.0.max(0) as u32);
+            if longest > 0 && longest < thumbs::THUMB_MAX_WIDTH {
+                let scale = (thumbs::THUMB_MAX_WIDTH as f32 / longest as f32).min(8.0);
+                image = svg_renderer.render_single_frame(&bytes, scale)?;
+            }
+            let size = image.size(0);
+            let width = size.width.0.max(0) as u32;
+            let height = size.height.0.max(0) as u32;
+            let bgra = image.as_bytes(0).context("SVG 光栅化为空")?.to_vec();
+            RasterImage {
+                width,
+                height,
+                bgra,
+            }
+        }
+    };
+    let thumb = thumbs::resize_bgra(
+        &raster.bgra,
+        raster.width,
+        raster.height,
+        thumbs::THUMB_MAX_WIDTH,
+        thumbs::THUMB_MAX_HEIGHT,
+    )?;
+    let data = thumbs::encode_thumb(thumb.width, thumb.height, &thumb.bgra);
+    thumbs::save_thumb(cache_dir, &key, &data);
+    raster_to_render_image(thumb)
+}
+
 fn raster_to_render_image(raster: RasterImage) -> Result<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(raster.width, raster.height, raster.bgra)
         .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
@@ -704,7 +1063,7 @@ fn viewport_size(window: &Window) -> SizeF {
     }
 }
 
-fn empty_state(title: String, hint: Option<&str>) -> Div {
+fn empty_state(title: String, hint: Option<&str>, title_color: u32) -> Div {
     let mut element = div()
         .size_full()
         .flex()
@@ -712,7 +1071,7 @@ fn empty_state(title: String, hint: Option<&str>) -> Div {
         .items_center()
         .justify_center()
         .gap_2()
-        .child(div().text_lg().text_color(rgb(TEXT)).child(title));
+        .child(div().text_lg().text_color(rgb(title_color)).child(title));
     if let Some(hint) = hint {
         element = element.child(
             div()
@@ -726,11 +1085,10 @@ fn empty_state(title: String, hint: Option<&str>) -> Div {
 
 impl Render for LumenApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hud = self.hud(window);
+        let viewport = viewport_size(window);
+        let pixel_scale = window.scale_factor();
 
         let body = if let Some(displayed) = &self.displayed {
-            let viewport = viewport_size(window);
-            let pixel_scale = window.scale_factor();
             let image_size = SizeF {
                 width: displayed.width as f32,
                 height: displayed.height as f32,
@@ -799,16 +1157,19 @@ impl Render for LumenApp {
                 .into_any_element()
         } else if let Some(notice) = &self.notice {
             empty_state(
-                notice.clone(),
+                notice.message.clone(),
                 Some("把图片或 SVG 拖到这里 · 或按 Ctrl+O 打开文件"),
+                if notice.error { TEXT_NOTICE } else { TEXT },
             )
             .into_any_element()
         } else if let Some(target) = &self.target {
-            empty_state(format!("正在打开 {}", display_name(target)), None).into_any_element()
+            empty_state(format!("正在打开 {}", display_name(target)), None, TEXT)
+                .into_any_element()
         } else {
             empty_state(
                 "把图片或 SVG 拖到这里".into(),
                 Some("或按 Ctrl+O 打开文件 · 支持 JPEG / PNG / WebP / GIF / BMP / ICO / TIFF / SVG"),
+                TEXT,
             )
             .into_any_element()
         };
@@ -822,7 +1183,9 @@ impl Render for LumenApp {
             .font_family("Segoe UI")
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(Self::on_drop_paths))
-            .on_action(cx.listener(Self::open_file))
+            .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_close_menu))
             .on_action(cx.listener(Self::on_prev_image))
             .on_action(cx.listener(Self::on_next_image))
             .on_action(cx.listener(Self::on_first_image))
@@ -833,11 +1196,13 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_zoom_actual))
             .child(body);
 
-        if let Some((line, is_notice)) = hud {
+        if self.displayed.is_some()
+            && let Some(notice) = &self.notice
+        {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(14.))
+                    .top(px(12.))
                     .left_0()
                     .right_0()
                     .flex()
@@ -847,12 +1212,266 @@ impl Render for LumenApp {
                             .px_3()
                             .py_1()
                             .rounded_full()
-                            .bg(rgb(HUD_BG))
+                            .bg(rgb(PILL_BG))
+                            .border_1()
+                            .border_color(rgb(PILL_BORDER))
                             .text_xs()
-                            .text_color(rgb(if is_notice { TEXT_NOTICE } else { TEXT_MUTED }))
-                            .child(line),
+                            .text_color(rgb(if notice.error {
+                                TEXT_NOTICE
+                            } else {
+                                TEXT_SUCCESS
+                            }))
+                            .child(notice.message.clone()),
                     ),
             );
+        }
+
+        let show_chrome = self.displayed.is_some() && self.chrome_visible;
+        if show_chrome {
+            let displayed = self.displayed.as_ref().expect("checked above");
+            let shown_path = self.target.as_deref().unwrap_or(displayed.path.as_path());
+            let mut meta = Vec::new();
+            if !self.entries.is_empty() {
+                meta.push(format!("{} / {}", self.index + 1, self.entries.len()));
+            }
+            meta.push(format!("{} × {}", displayed.width, displayed.height));
+            let image_size = SizeF {
+                width: displayed.width as f32,
+                height: displayed.height as f32,
+            };
+            let scale = view::effective_scale(self.view_state(), viewport, image_size, pixel_scale);
+            meta.push(format!("{}%", (scale * 100.0).round() as i32));
+            if self
+                .target
+                .as_deref()
+                .is_some_and(|target| target != displayed.path.as_path())
+            {
+                meta.push("解码中…".into());
+            }
+
+            root = root.child(
+                div()
+                    .id("lumen-info")
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .max_w(px(viewport.width * 0.62))
+                    .px_3()
+                    .py(px(6.))
+                    .rounded_full()
+                    .bg(rgb(PILL_BG))
+                    .border_1()
+                    .border_color(rgb(PILL_BORDER))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .on_hover(cx.listener(Self::on_chrome_hover))
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT))
+                            .overflow_hidden()
+                            .child(display_name(shown_path)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .flex_none()
+                            .child(meta.join(" · ")),
+                    ),
+            );
+
+            root = root.child(
+                div()
+                    .id("lumen-menu-button")
+                    .absolute()
+                    .top(px(12.))
+                    .right(px(12.))
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(rgb(PILL_BG))
+                    .border_1()
+                    .border_color(rgb(PILL_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER_BG)))
+                    .on_hover(cx.listener(Self::on_chrome_hover))
+                    .on_click(cx.listener(Self::on_menu_button))
+                    .children(
+                        (0..3).map(|_| {
+                            div()
+                                .size(px(3.))
+                                .rounded_full()
+                                .bg(rgb(TEXT_MUTED))
+                        }),
+                    ),
+            );
+
+            if self.menu_open {
+                let menu_item = |label: &'static str| {
+                    div()
+                        .h(px(32.))
+                        .mx(px(4.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(TEXT))
+                        .hover(|style| style.bg(rgb(HOVER_BG)))
+                        .child(label)
+                };
+                root = root.child(
+                    div()
+                        .id("lumen-menu")
+                        .absolute()
+                        .top(px(52.))
+                        .right(px(12.))
+                        .w(px(216.))
+                        .py(px(4.))
+                        .rounded(px(10.))
+                        .bg(rgb(MENU_BG))
+                        .border_1()
+                        .border_color(rgb(PILL_BORDER))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_hover(cx.listener(Self::on_chrome_hover))
+                        .child(
+                            menu_item("打开文件…")
+                                .id("menu-open-file")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.close_menu(cx);
+                                        this.pick_file(cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            menu_item("打开文件夹…")
+                                .id("menu-open-folder")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.close_menu(cx);
+                                        this.pick_folder(cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(px(1.))
+                                .mx(px(6.))
+                                .my(px(4.))
+                                .bg(rgb(PILL_BORDER)),
+                        )
+                        .child(
+                            menu_item("注册为看图程序")
+                                .id("menu-register")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.close_menu(cx);
+                                        this.register_associations(cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            menu_item("取消注册")
+                                .id("menu-unregister")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.close_menu(cx);
+                                        this.unregister_associations(cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(px(1.))
+                                .mx(px(6.))
+                                .my(px(4.))
+                                .bg(rgb(PILL_BORDER)),
+                        )
+                        .child(
+                            menu_item("退出")
+                                .id("menu-quit")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.close_menu(cx);
+                                        cx.quit();
+                                    },
+                                )),
+                        ),
+                );
+            }
+
+            if self.entries.len() > 1 {
+                let items: Vec<AnyElement> = self
+                    .filmstrip_range()
+                    .map(|i| {
+                        let path = &self.entries[i];
+                        let is_current = i == self.index;
+                        let content = match self.thumbs.get(path) {
+                            Some(image) => img(image.clone())
+                                .w(px(72.))
+                                .h(px(48.))
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(6.))
+                                .into_any_element(),
+                            None => div()
+                                .w(px(72.))
+                                .h(px(48.))
+                                .rounded(px(6.))
+                                .bg(rgb(THUMB_PLACEHOLDER))
+                                .into_any_element(),
+                        };
+                        div()
+                            .id(("thumb", i))
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(is_current, |el| el.bg(rgb(THUMB_RING)))
+                            .when(!is_current, |el| {
+                                el.opacity(0.72).hover(|style| style.opacity(1.0))
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.menu_open = false;
+                                this.show_index(i, cx);
+                            }))
+                            .child(content)
+                            .into_any_element()
+                    })
+                    .collect();
+
+                root = root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(16.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("lumen-filmstrip")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .p(px(6.))
+                                .rounded(px(14.))
+                                .bg(rgb(PILL_BG))
+                                .border_1()
+                                .border_color(rgb(PILL_BORDER))
+                                .on_hover(cx.listener(Self::on_chrome_hover))
+                                .children(items),
+                        ),
+                );
+            }
         }
         root
     }
