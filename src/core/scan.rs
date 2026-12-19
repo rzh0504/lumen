@@ -7,24 +7,37 @@ use anyhow::{Context, Result};
 use super::formats;
 
 pub fn list_images_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+    let mut named = Vec::new();
     let entries =
         fs::read_dir(dir).with_context(|| format!("读取文件夹失败：{}", dir.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("读取文件夹项失败：{}", dir.display()))?;
         let path = entry.path();
-        if !path.is_file() || !formats::is_supported_path(&path) {
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("读取文件类型失败：{}", path.display()))?;
+        if !file_type.is_file() && !(file_type.is_symlink() && path.is_file()) {
             continue;
         }
-        paths.push(path);
+        if !formats::is_supported_path(&path) {
+            continue;
+        }
+        let key = natural_key(&file_name(&path));
+        named.push((path, key));
     }
-    paths.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
-    Ok(paths)
+    named.sort_by(|a, b| natural_cmp_chars(&a.1, &b.1));
+    Ok(named.into_iter().map(|(path, _)| path).collect())
+}
+
+fn natural_key(name: &str) -> Vec<char> {
+    name.chars().flat_map(char::to_lowercase).collect()
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let a_chars: Vec<char> = a.chars().flat_map(char::to_lowercase).collect();
-    let b_chars: Vec<char> = b.chars().flat_map(char::to_lowercase).collect();
+    natural_cmp_chars(&natural_key(a), &natural_key(b))
+}
+
+fn natural_cmp_chars(a_chars: &[char], b_chars: &[char]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a_chars.len() && j < b_chars.len() {
         let ac = a_chars[i];
@@ -59,10 +72,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             j += 1;
         }
     }
-    a_chars
-        .len()
-        .cmp(&b_chars.len())
-        .then_with(|| a_chars.cmp(&b_chars))
+    a_chars.len().cmp(&b_chars.len())
 }
 
 fn trim_leading_zeros(digits: &[char]) -> &[char] {

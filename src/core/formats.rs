@@ -85,21 +85,23 @@ pub fn format_by_id(id: &str) -> Option<&'static FormatInfo> {
 }
 
 pub fn is_supported_path(path: &Path) -> bool {
-    extension(path).is_some_and(|ext| SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+    extension(path).is_some_and(|ext| {
+        SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+    })
 }
 
 pub fn is_svg(path: &Path) -> bool {
-    extension(path).is_some_and(|ext| ext == "svg")
+    extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
 }
 
 pub fn is_webm(path: &Path) -> bool {
-    extension(path).is_some_and(|ext| ext == "webm")
+    extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
 }
 
-fn extension(path: &Path) -> Option<String> {
-    path.extension()?
-        .to_str()
-        .map(|ext| ext.to_ascii_lowercase())
+fn extension(path: &Path) -> Option<&str> {
+    path.extension()?.to_str()
 }
 
 #[cfg(test)]
