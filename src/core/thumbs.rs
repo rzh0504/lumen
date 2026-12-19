@@ -56,6 +56,42 @@ pub fn save_thumb(cache_dir: &Path, key: &str, data: &[u8]) {
     }
 }
 
+pub fn cache_stats(cache_dir: &Path) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "lumt")
+            && let Ok(meta) = entry.metadata()
+        {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    (files, bytes)
+}
+
+pub fn clear_cache(cache_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "lumt" || ext == "tmp")
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn encode_thumb(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + bgra.len());
     out.extend_from_slice(MAGIC);

@@ -46,7 +46,12 @@ pub struct ResolvedView {
 pub const MIN_SCALE: f32 = 0.01;
 pub const MAX_SCALE: f32 = 64.0;
 
-pub fn fit_scale(viewport: SizeF, image: SizeF, pixel_scale: f32) -> f32 {
+pub fn fit_scale(
+    viewport: SizeF,
+    image: SizeF,
+    pixel_scale: f32,
+    allow_upscale: bool,
+) -> f32 {
     if image.width <= 0.0
         || image.height <= 0.0
         || viewport.width <= 0.0
@@ -57,12 +62,23 @@ pub fn fit_scale(viewport: SizeF, image: SizeF, pixel_scale: f32) -> f32 {
     }
     let fit_x = viewport.width * pixel_scale / image.width;
     let fit_y = viewport.height * pixel_scale / image.height;
-    fit_x.min(fit_y).min(1.0)
+    let fit = fit_x.min(fit_y);
+    if allow_upscale {
+        fit.min(MAX_SCALE)
+    } else {
+        fit.min(1.0)
+    }
 }
 
-pub fn effective_scale(state: ViewState, viewport: SizeF, image: SizeF, pixel_scale: f32) -> f32 {
+pub fn effective_scale(
+    state: ViewState,
+    viewport: SizeF,
+    image: SizeF,
+    pixel_scale: f32,
+    allow_upscale: bool,
+) -> f32 {
     match state.zoom {
-        ZoomMode::Fit => fit_scale(viewport, image, pixel_scale),
+        ZoomMode::Fit => fit_scale(viewport, image, pixel_scale, allow_upscale),
         ZoomMode::Fixed(scale) => scale.clamp(MIN_SCALE, MAX_SCALE),
     }
 }
@@ -87,8 +103,14 @@ pub fn clamp_pan(
     }
 }
 
-pub fn resolve(state: ViewState, viewport: SizeF, image: SizeF, pixel_scale: f32) -> ResolvedView {
-    let scale = effective_scale(state, viewport, image, pixel_scale);
+pub fn resolve(
+    state: ViewState,
+    viewport: SizeF,
+    image: SizeF,
+    pixel_scale: f32,
+    allow_upscale: bool,
+) -> ResolvedView {
+    let scale = effective_scale(state, viewport, image, pixel_scale, allow_upscale);
     let pan = match state.zoom {
         ZoomMode::Fit => PointF::default(),
         ZoomMode::Fixed(_) => clamp_pan(state.pan, scale, viewport, image, pixel_scale),
@@ -97,18 +119,20 @@ pub fn resolve(state: ViewState, viewport: SizeF, image: SizeF, pixel_scale: f32
 }
 
 /// Zooms around a point expressed in logical pixels relative to the viewport center.
+#[allow(clippy::too_many_arguments)]
 pub fn zoom_at(
     state: ViewState,
     viewport: SizeF,
     image: SizeF,
     pixel_scale: f32,
+    allow_upscale: bool,
     cursor_from_center: PointF,
     factor: f32,
 ) -> ViewState {
     if !factor.is_finite() || factor <= 0.0 || pixel_scale <= 0.0 {
         return state;
     }
-    let current = resolve(state, viewport, image, pixel_scale);
+    let current = resolve(state, viewport, image, pixel_scale, allow_upscale);
     let new_scale = (current.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
     let old_logical = current.scale / pixel_scale;
     if old_logical <= 0.0 {
@@ -141,18 +165,18 @@ mod tests {
     };
 
     #[test]
-    fn fit_scales_down_but_never_upscales() {
+    fn fit_scales_down_but_never_upscales_by_default() {
         let big = SizeF {
             width: 4000.0,
             height: 1600.0,
         };
-        assert!(close(fit_scale(VIEWPORT, big, 1.0), 0.25));
+        assert!(close(fit_scale(VIEWPORT, big, 1.0, false), 0.25));
 
         let small = SizeF {
             width: 200.0,
             height: 100.0,
         };
-        assert!(close(fit_scale(VIEWPORT, small, 1.0), 1.0));
+        assert!(close(fit_scale(VIEWPORT, small, 1.0, false), 1.0));
 
         let hires_viewport = SizeF {
             width: 1000.0,
@@ -162,7 +186,16 @@ mod tests {
             width: 2500.0,
             height: 2000.0,
         };
-        assert!(close(fit_scale(hires_viewport, image, 2.0), 0.8));
+        assert!(close(fit_scale(hires_viewport, image, 2.0, false), 0.8));
+    }
+
+    #[test]
+    fn fit_can_upscale_when_enabled() {
+        let small = SizeF {
+            width: 200.0,
+            height: 100.0,
+        };
+        assert!(close(fit_scale(VIEWPORT, small, 1.0, true), 5.0));
     }
 
     #[test]
@@ -175,7 +208,7 @@ mod tests {
             width: 500.0,
             height: 500.0,
         };
-        let resolved = resolve(state, VIEWPORT, image, 1.5);
+        let resolved = resolve(state, VIEWPORT, image, 1.5, false);
         assert!(close(resolved.scale, 1.0));
     }
 
@@ -204,15 +237,23 @@ mod tests {
             height: 1600.0,
         };
         let cursor = PointF { x: 100.0, y: 50.0 };
-        let before = resolve(ViewState::default(), VIEWPORT, image, 1.0);
+        let before = resolve(ViewState::default(), VIEWPORT, image, 1.0, false);
         let old_logical = before.scale;
         let image_point = PointF {
             x: (cursor.x - before.pan.x) / old_logical,
             y: (cursor.y - before.pan.y) / old_logical,
         };
 
-        let next = zoom_at(ViewState::default(), VIEWPORT, image, 1.0, cursor, 2.0);
-        let after = resolve(next, VIEWPORT, image, 1.0);
+        let next = zoom_at(
+            ViewState::default(),
+            VIEWPORT,
+            image,
+            1.0,
+            false,
+            cursor,
+            2.0,
+        );
+        let after = resolve(next, VIEWPORT, image, 1.0, false);
         let new_logical = after.scale;
         let image_point_after = PointF {
             x: (cursor.x - after.pan.x) / new_logical,

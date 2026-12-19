@@ -1,12 +1,16 @@
 mod app;
+mod assets;
 mod associations;
 mod single_instance;
+mod theme;
 
 use std::path::PathBuf;
 
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
+    size,
 };
+use lumen::core::settings::Settings;
 
 fn main() {
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -24,42 +28,65 @@ fn main() {
         }
     };
 
+    let settings = Settings::load();
+    let stored_bounds = settings.window_bounds.filter(|_| settings.remember_window);
     let initial = paths.into_iter().next();
-    gpui_platform::application().run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("ctrl-o", app::OpenFile, None),
-            KeyBinding::new("ctrl-shift-o", app::OpenFolder, None),
-            KeyBinding::new("escape", app::CloseMenu, None),
-            KeyBinding::new("left", app::PrevImage, None),
-            KeyBinding::new("up", app::PrevImage, None),
-            KeyBinding::new("pageup", app::PrevImage, None),
-            KeyBinding::new("shift-space", app::PrevImage, None),
-            KeyBinding::new("right", app::NextImage, None),
-            KeyBinding::new("down", app::NextImage, None),
-            KeyBinding::new("pagedown", app::NextImage, None),
-            KeyBinding::new("space", app::NextImage, None),
-            KeyBinding::new("home", app::FirstImage, None),
-            KeyBinding::new("end", app::LastImage, None),
-            KeyBinding::new("0", app::ZoomFit, None),
-            KeyBinding::new("1", app::ZoomActual, None),
-            KeyBinding::new("=", app::ZoomIn, None),
-            KeyBinding::new("-", app::ZoomOut, None),
-        ]);
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Lumen".into()),
+
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-o", app::OpenFile, None),
+                KeyBinding::new("ctrl-shift-o", app::OpenFolder, None),
+                KeyBinding::new("ctrl-,", app::OpenSettings, None),
+                KeyBinding::new("f11", app::ToggleFullscreen, None),
+                KeyBinding::new("escape", app::Escape, None),
+                KeyBinding::new("left", app::PrevImage, None),
+                KeyBinding::new("up", app::PrevImage, None),
+                KeyBinding::new("pageup", app::PrevImage, None),
+                KeyBinding::new("shift-space", app::PrevImage, None),
+                KeyBinding::new("right", app::NextImage, None),
+                KeyBinding::new("down", app::NextImage, None),
+                KeyBinding::new("pagedown", app::NextImage, None),
+                KeyBinding::new("space", app::NextImage, None),
+                KeyBinding::new("home", app::FirstImage, None),
+                KeyBinding::new("end", app::LastImage, None),
+                KeyBinding::new("0", app::ZoomFit, None),
+                KeyBinding::new("1", app::ZoomActual, None),
+                KeyBinding::new("=", app::ZoomIn, None),
+                KeyBinding::new("-", app::ZoomOut, None),
+            ]);
+            let bounds = match stored_bounds {
+                Some(bounds) => Bounds {
+                    origin: point(px(bounds.x), px(bounds.y)),
+                    size: size(px(bounds.width), px(bounds.height)),
+                },
+                None => Bounds::centered(None, size(px(1120.), px(740.)), cx),
+            };
+            let settings_for_app = settings.clone();
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Lumen".into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| app::LumenApp::new(initial.clone(), server, window, cx))
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        app::LumenApp::new(
+                            initial.clone(),
+                            server,
+                            settings_for_app,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
