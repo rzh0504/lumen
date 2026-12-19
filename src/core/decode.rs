@@ -638,6 +638,11 @@ mod tests {
         let small = jpeg_bytes(64, 48, [120, 140, 160]);
         let full = decode_still_bytes_fit(&small, 144, 96).unwrap();
         assert_eq!((full.width, full.height), (64, 48));
+
+        let gray = gray_jpeg_bytes(256, 192, 128);
+        let gray_thumb = decode_still_bytes_fit(&gray, 64, 48).unwrap();
+        assert_eq!((gray_thumb.width, gray_thumb.height), (64, 48));
+        assert_eq!(gray_thumb.bgra[3], 255);
     }
 
     #[test]
