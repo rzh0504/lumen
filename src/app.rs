@@ -114,6 +114,13 @@ struct DragState {
     start_pan: PointF,
 }
 
+struct Preview {
+    path: PathBuf,
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+}
+
 #[derive(Clone, Copy)]
 enum StickerAnchor {
     Center,
@@ -146,6 +153,7 @@ pub struct LumenApp {
     index: usize,
     target: Option<PathBuf>,
     displayed: Option<Displayed>,
+    preview: Option<Preview>,
     cache: HashMap<PathBuf, CacheEntry>,
     cache_bytes: usize,
     cache_tick: u64,
@@ -224,6 +232,7 @@ impl LumenApp {
             index: 0,
             target: None,
             displayed: None,
+            preview: None,
             cache: HashMap::new(),
             cache_bytes: 0,
             cache_tick: 0,
@@ -376,8 +385,29 @@ impl LumenApp {
             .displayed
             .as_ref()
             .map(|displayed| displayed.path.clone());
+        self.preview = None;
         self.sync_animation(cx);
         self.set_error_notice(message, cx);
+    }
+
+    fn set_preview(&mut self, path: PathBuf, image: Arc<RenderImage>) {
+        if self.borderless {
+            self.preview = None;
+            return;
+        }
+        let size = image.size(0);
+        let width = size.width.0.max(0) as u32;
+        let height = size.height.0.max(0) as u32;
+        if width == 0 || height == 0 {
+            self.preview = None;
+            return;
+        }
+        self.preview = Some(Preview {
+            path,
+            image,
+            width,
+            height,
+        });
     }
 
     // ----- open / drop / settings navigation -----
@@ -477,6 +507,7 @@ impl LumenApp {
         self.slider_drag = false;
         self.borderless_controls_hovered = false;
         if borderless {
+            self.preview = None;
             let (return_bounds, maximized) = match window.window_bounds() {
                 WindowBounds::Maximized(bounds) => (bounds, true),
                 WindowBounds::Windowed(bounds) => (bounds, false),
@@ -1153,6 +1184,7 @@ impl LumenApp {
         self.target = Some(path.clone());
         self.notice = None;
         self.zoom_menu_open = false;
+        self.preview = None;
         self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
         if let Some(cached) = self.cache_get(&path) {
@@ -1167,6 +1199,9 @@ impl LumenApp {
                 cx,
             );
         } else {
+            if let Some(thumb) = self.thumbs.get(&path).cloned() {
+                self.set_preview(path.clone(), thumb);
+            }
             self.request_decode(path, Priority::High, true, cx);
         }
         cx.notify();
@@ -1362,6 +1397,7 @@ impl LumenApp {
             .displayed
             .as_ref()
             .is_some_and(|displayed| displayed.path == path);
+        self.preview = None;
         if same {
             let upgrade = self
                 .displayed
@@ -1632,6 +1668,7 @@ impl LumenApp {
         self.thumbs.clear();
         self.thumb_failed.clear();
         self.thumb_queue.clear();
+        self.preview = None;
     }
 
     fn thumb_in_range(&self, path: &Path) -> bool {
@@ -1747,10 +1784,18 @@ impl LumenApp {
             return;
         }
         if self.thumb_in_range(&path) {
+            let is_target = self.target.as_deref() == Some(path.as_path())
+                && self
+                    .displayed
+                    .as_ref()
+                    .is_none_or(|displayed| displayed.path != path);
             match result {
                 Ok(image) => {
-                    self.thumbs.insert(path, image);
-                    if self.filmstrip_visible {
+                    self.thumbs.insert(path.clone(), image.clone());
+                    if is_target {
+                        self.set_preview(path, image);
+                        cx.notify();
+                    } else if self.filmstrip_visible {
                         cx.notify();
                     }
                 }
@@ -2401,6 +2446,64 @@ impl LumenApp {
         let total = viewport_size(window);
         self.last_viewport_width = total.width;
         let pixel_scale = window.scale_factor();
+
+        if !self.borderless
+            && let Some(preview) = self.preview.as_ref()
+            && self.target.as_deref() == Some(preview.path.as_path())
+        {
+            let image = preview.image.clone();
+            let image_size = SizeF {
+                width: preview.width as f32,
+                height: preview.height as f32,
+            };
+            let original_is_small = preview.width < thumbs::THUMB_MAX_WIDTH
+                && preview.height < thumbs::THUMB_MAX_HEIGHT;
+            let allow_upscale = if original_is_small {
+                self.fit_allow_upscale()
+            } else {
+                true
+            };
+            return div()
+                .id("lumen-viewer")
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let pixel_scale = window.scale_factor();
+                            let viewport = SizeF {
+                                width: f32::from(bounds.size.width),
+                                height: f32::from(bounds.size.height),
+                            };
+                            let scale =
+                                view::fit_scale(viewport, image_size, pixel_scale, allow_upscale);
+                            let width = image_size.width * scale / pixel_scale;
+                            let height = image_size.height * scale / pixel_scale;
+                            let origin_x = f32::from(bounds.origin.x)
+                                + f32::from(bounds.size.width) / 2.0
+                                - width / 2.0;
+                            let origin_y = f32::from(bounds.origin.y)
+                                + f32::from(bounds.size.height) / 2.0
+                                - height / 2.0;
+                            let image_bounds = Bounds {
+                                origin: point(px(origin_x), px(origin_y)),
+                                size: size(px(width), px(height)),
+                            };
+                            let _ = window.paint_image(
+                                bounds,
+                                image_bounds,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element();
+        }
 
         if let Some(displayed) = &self.displayed {
             let allow_upscale = self.fit_allow_upscale();
