@@ -16,6 +16,17 @@ pub struct PointF {
     pub y: f32,
 }
 
+/// Whether a downscaled preview layer has enough pixels for the current
+/// displayed image size (both measured in device pixels).
+pub fn preview_sufficient(
+    required_width: f32,
+    required_height: f32,
+    preview_width: u32,
+    preview_height: u32,
+) -> bool {
+    required_width <= preview_width as f32 + 0.5 && required_height <= preview_height as f32 + 0.5
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ZoomMode {
     Fit,
@@ -344,5 +355,12 @@ mod tests {
         assert!(close(image_point.x, image_point_after.x));
         assert!(close(image_point.y, image_point_after.y));
         assert_eq!(next.zoom, ZoomMode::Fixed(1.0));
+    }
+
+    #[test]
+    fn preview_layer_covers_required_pixels_only() {
+        assert!(preview_sufficient(1920.0, 1280.0, 2560, 1707));
+        assert!(!preview_sufficient(4000.0, 2666.0, 2560, 1707));
+        assert!(preview_sufficient(2560.4, 1707.4, 2560, 1707));
     }
 }

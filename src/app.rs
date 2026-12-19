@@ -21,7 +21,7 @@ use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::settings::{DefaultZoom, Settings, StoredWindowBounds};
 use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
-use lumen::core::{formats, scan};
+use lumen::core::{formats, resample, scan};
 
 use crate::assets::*;
 use crate::single_instance::InstanceServer;
@@ -53,6 +53,10 @@ pub(super) const FILMSTRIP_HEIGHT: f32 = 60.0;
 const ZOOM_KEY_FACTOR: f32 = 1.25;
 const THUMB_WORKERS: usize = 2;
 const WEBM_HEAD_FRAMES: usize = 90;
+const DISPLAY_PREVIEW_MAX_SIDE: u32 = 2560;
+const DISPLAY_PREVIEW_MIN_PIXELS: u64 = 17_000_000;
+const TILE_SIZE: u32 = 512;
+const MAX_CACHED_TILES: usize = 64;
 const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
@@ -83,6 +87,7 @@ pub(super) enum SettingsSection {
 struct Displayed {
     path: PathBuf,
     image: Arc<RenderImage>,
+    preview: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     downsampled_from: Option<(u32, u32)>,
@@ -92,6 +97,7 @@ struct Displayed {
 
 struct CacheEntry {
     image: Arc<RenderImage>,
+    preview: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     downsampled_from: Option<(u32, u32)>,
@@ -103,6 +109,7 @@ struct CacheEntry {
 
 struct CachedImage {
     image: Arc<RenderImage>,
+    preview: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     downsampled_from: Option<(u32, u32)>,
@@ -113,6 +120,63 @@ struct CachedImage {
 struct DragState {
     start_pointer: Point<Pixels>,
     start_pan: PointF,
+}
+
+#[derive(Default)]
+struct TileCache {
+    entries: HashMap<(usize, u32, u32), (Arc<RenderImage>, u64)>,
+    tick: u64,
+}
+
+fn cached_tile(
+    cache: &Rc<RefCell<TileCache>>,
+    image: &Arc<RenderImage>,
+    image_width: u32,
+    image_height: u32,
+    tile_x: u32,
+    tile_y: u32,
+) -> Option<Arc<RenderImage>> {
+    let key = (image.id.0, tile_x, tile_y);
+    {
+        let mut cache = cache.borrow_mut();
+        cache.tick += 1;
+        let tick = cache.tick;
+        if let Some((tile, last_used)) = cache.entries.get_mut(&key) {
+            *last_used = tick;
+            return Some(tile.clone());
+        }
+    }
+    let x = tile_x * TILE_SIZE;
+    let y = tile_y * TILE_SIZE;
+    if x >= image_width || y >= image_height {
+        return None;
+    }
+    let width = (image_width - x).min(TILE_SIZE);
+    let height = (image_height - y).min(TILE_SIZE);
+    let bytes = image.as_bytes(0)?;
+    let bgra =
+        resample::crop_bgra(bytes, image_width, image_height, x, y, width, height).ok()?;
+    let tile = raster_to_render_image(RasterImage {
+        width,
+        height,
+        bgra,
+        downsampled_from: None,
+    })
+    .ok()?;
+    let mut cache = cache.borrow_mut();
+    cache.tick += 1;
+    let tick = cache.tick;
+    if cache.entries.len() >= MAX_CACHED_TILES
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(key, _)| *key)
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.entries.insert(key, (tile.clone(), tick));
+    Some(tile)
 }
 
 struct Preview {
@@ -155,6 +219,7 @@ pub struct LumenApp {
     target: Option<PathBuf>,
     displayed: Option<Displayed>,
     preview: Option<Preview>,
+    tile_cache: Rc<RefCell<TileCache>>,
     cache: HashMap<PathBuf, CacheEntry>,
     cache_bytes: usize,
     cache_tick: u64,
@@ -237,6 +302,7 @@ impl LumenApp {
             target: None,
             displayed: None,
             preview: None,
+            tile_cache: Rc::new(RefCell::new(TileCache::default())),
             cache: HashMap::new(),
             cache_bytes: 0,
             cache_tick: 0,
@@ -1204,6 +1270,7 @@ impl LumenApp {
             self.apply_displayed(
                 path,
                 cached.image,
+                cached.preview,
                 cached.width,
                 cached.height,
                 cached.downsampled_from,
@@ -1334,6 +1401,7 @@ impl LumenApp {
         let is_target = self.target.as_deref() == Some(path.as_path());
         let LoadedImage {
             image,
+            preview,
             width,
             height,
             downsampled_from,
@@ -1343,6 +1411,7 @@ impl LumenApp {
         self.cache_insert(
             path.clone(),
             image.clone(),
+            preview.clone(),
             width,
             height,
             downsampled_from,
@@ -1354,6 +1423,7 @@ impl LumenApp {
             self.apply_displayed(
                 path,
                 image,
+                preview,
                 width,
                 height,
                 downsampled_from,
@@ -1376,6 +1446,7 @@ impl LumenApp {
         let is_target = self.target.as_deref() == Some(path.as_path());
         let LoadedImage {
             image,
+            preview,
             width,
             height,
             downsampled_from,
@@ -1385,6 +1456,7 @@ impl LumenApp {
         self.cache_insert(
             path.clone(),
             image.clone(),
+            preview.clone(),
             width,
             height,
             downsampled_from,
@@ -1396,6 +1468,7 @@ impl LumenApp {
             self.apply_displayed(
                 path,
                 image,
+                preview,
                 width,
                 height,
                 downsampled_from,
@@ -1413,6 +1486,7 @@ impl LumenApp {
             Ok(loaded) => {
                 let LoadedImage {
                     image,
+                    preview,
                     width,
                     height,
                     downsampled_from,
@@ -1422,6 +1496,7 @@ impl LumenApp {
                 self.cache_insert(
                     path.clone(),
                     image.clone(),
+                    preview.clone(),
                     width,
                     height,
                     downsampled_from,
@@ -1433,6 +1508,7 @@ impl LumenApp {
                     self.apply_displayed(
                         path,
                         image,
+                        preview,
                         width,
                         height,
                         downsampled_from,
@@ -1465,6 +1541,7 @@ impl LumenApp {
         &mut self,
         path: PathBuf,
         image: Arc<RenderImage>,
+        preview: Option<Arc<RenderImage>>,
         width: u32,
         height: u32,
         downsampled_from: Option<(u32, u32)>,
@@ -1472,6 +1549,7 @@ impl LumenApp {
         file_size: u64,
         cx: &mut Context<Self>,
     ) {
+        let path_for_preview = path.clone();
         let same = self
             .displayed
             .as_ref()
@@ -1487,6 +1565,7 @@ impl LumenApp {
                 let resume_frame = self.anim_frame;
                 if let Some(displayed) = self.displayed.as_mut() {
                     displayed.image = image;
+                    displayed.preview = preview;
                     displayed.width = width;
                     displayed.height = height;
                     displayed.downsampled_from = downsampled_from;
@@ -1502,12 +1581,14 @@ impl LumenApp {
             self.displayed = Some(Displayed {
                 path,
                 image,
+                preview,
                 width,
                 height,
                 downsampled_from,
                 format_label,
                 file_size,
             });
+            self.tile_cache.borrow_mut().entries.clear();
             let default_zoom = if self.borderless {
                 DefaultZoom::Fit
             } else {
@@ -1541,10 +1622,81 @@ impl LumenApp {
             }
             self.evict_cache(cx);
         }
+        let needs_preview = !decode::is_animation_candidate(&path_for_preview)
+            && self.displayed.as_ref().is_some_and(|displayed| {
+                displayed.preview.is_none() && preview_eligible(&displayed.image)
+            });
+        if needs_preview {
+            let image_for_preview = self
+                .displayed
+                .as_ref()
+                .map(|displayed| displayed.image.clone())
+                .expect("displayed image exists");
+            self.request_display_preview(path_for_preview, image_for_preview, cx);
+        }
         self.preload_skipped.clear();
         self.preload_neighbors(cx);
         self.ensure_visible_thumbs(cx);
         cx.notify();
+    }
+
+    fn request_display_preview(
+        &mut self,
+        path: PathBuf,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let task_image = image.clone();
+        let loader = cx
+            .background_executor()
+            .spawn_with_priority(Priority::Low, async move {
+                build_display_preview(&task_image)
+            });
+        cx.spawn(async move |this, cx| {
+            let Some(preview) = loader.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.on_display_preview_ready(path, image, preview, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_display_preview_ready(
+        &mut self,
+        path: PathBuf,
+        image: Arc<RenderImage>,
+        preview: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(displayed) = self.displayed.as_mut()
+            && displayed.path == path
+            && displayed.image.id == image.id
+            && displayed.image.frame_count() == 1
+            && displayed.preview.is_none()
+        {
+            displayed.preview = Some(preview.clone());
+            changed = true;
+        }
+        let mut added_cache_bytes = 0usize;
+        if let Some(entry) = self.cache.get_mut(&path)
+            && entry.image.id == image.id
+            && entry.preview.is_none()
+        {
+            let bytes = render_image_bytes(&preview);
+            entry.preview = Some(preview);
+            entry.bytes = entry.bytes.saturating_add(bytes);
+            added_cache_bytes = bytes;
+        }
+        if added_cache_bytes > 0 {
+            self.cache_bytes = self.cache_bytes.saturating_add(added_cache_bytes);
+            self.evict_cache(cx);
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn sync_animation(&mut self, cx: &mut Context<Self>) {
@@ -1716,6 +1868,7 @@ impl LumenApp {
                 if useful {
                     let LoadedImage {
                         image,
+                        preview,
                         width,
                         height,
                         downsampled_from,
@@ -1725,6 +1878,7 @@ impl LumenApp {
                     self.cache_insert(
                         path.clone(),
                         image.clone(),
+                        preview.clone(),
                         width,
                         height,
                         downsampled_from,
@@ -1736,6 +1890,7 @@ impl LumenApp {
                         self.apply_displayed(
                             path,
                             image,
+                            preview,
                             width,
                             height,
                             downsampled_from,
@@ -1774,6 +1929,7 @@ impl LumenApp {
         entry.last_used = tick;
         Some(CachedImage {
             image: entry.image.clone(),
+            preview: entry.preview.clone(),
             width: entry.width,
             height: entry.height,
             downsampled_from: entry.downsampled_from,
@@ -1787,6 +1943,7 @@ impl LumenApp {
         &mut self,
         path: PathBuf,
         image: Arc<RenderImage>,
+        preview: Option<Arc<RenderImage>>,
         width: u32,
         height: u32,
         downsampled_from: Option<(u32, u32)>,
@@ -1794,7 +1951,8 @@ impl LumenApp {
         file_size: u64,
         cx: &mut Context<Self>,
     ) {
-        let bytes = width as usize * height as usize * 4 * image.frame_count().max(1);
+        let bytes = width as usize * height as usize * 4 * image.frame_count().max(1)
+            + preview.as_deref().map_or(0, render_image_bytes);
         if let Some(old) = self.cache.remove(&path) {
             self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
             cx.drop_image(old.image, None);
@@ -1804,6 +1962,7 @@ impl LumenApp {
             path,
             CacheEntry {
                 image,
+                preview,
                 width,
                 height,
                 downsampled_from,
@@ -2715,12 +2874,179 @@ impl LumenApp {
             } else {
                 CursorStyle::Arrow
             };
-            let image = displayed.image.clone();
-            let frame_count = displayed.image.frame_count();
-            let frame_index = if frame_count > 1 {
-                self.anim_frame % frame_count
+            let full_image = displayed.image.clone();
+            let frame_count = full_image.frame_count();
+            let mut tiled = false;
+            let (render_image, frame_index) = if frame_count > 1 {
+                (full_image.clone(), self.anim_frame % frame_count)
+            } else if let Some(preview) = &displayed.preview {
+                let preview_size = preview.size(0);
+                if view::preview_sufficient(
+                    displayed.width as f32 * resolved.scale,
+                    displayed.height as f32 * resolved.scale,
+                    preview_size.width.0.max(0) as u32,
+                    preview_size.height.0.max(0) as u32,
+                ) {
+                    (preview.clone(), 0)
+                } else {
+                    tiled = true;
+                    (full_image.clone(), 0)
+                }
             } else {
-                0
+                (full_image.clone(), 0)
+            };
+            let canvas_element = if tiled {
+                let source_width = displayed.width;
+                let source_height = displayed.height;
+                let tile_cache = self.tile_cache.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pixel_scale = window.scale_factor();
+                        let viewport = SizeF {
+                            width: f32::from(bounds.size.width),
+                            height: f32::from(bounds.size.height),
+                        };
+                        let resolved = view::resolve(
+                            state,
+                            viewport,
+                            image_size,
+                            pixel_scale,
+                            allow_upscale,
+                        );
+                        let width = image_size.width * resolved.scale / pixel_scale;
+                        let height = image_size.height * resolved.scale / pixel_scale;
+                        if width <= 0.0 || height <= 0.0 {
+                            return;
+                        }
+                        let left = f32::from(bounds.origin.x)
+                            + f32::from(bounds.size.width) / 2.0
+                            + resolved.pan.x
+                            - width / 2.0;
+                        let top = f32::from(bounds.origin.y)
+                            + f32::from(bounds.size.height) / 2.0
+                            + resolved.pan.y
+                            - height / 2.0;
+                        let right = left + width;
+                        let bottom = top + height;
+                        let canvas_left = f32::from(bounds.origin.x);
+                        let canvas_top = f32::from(bounds.origin.y);
+                        let canvas_right = canvas_left + f32::from(bounds.size.width);
+                        let canvas_bottom = canvas_top + f32::from(bounds.size.height);
+                        let visible_left = left.max(canvas_left);
+                        let visible_top = top.max(canvas_top);
+                        let visible_right = right.min(canvas_right);
+                        let visible_bottom = bottom.min(canvas_bottom);
+                        if visible_right <= visible_left || visible_bottom <= visible_top {
+                            return;
+                        }
+                        let image_width = source_width as f32;
+                        let image_height = source_height as f32;
+                        let src_x0 = (((visible_left - left) / width) * image_width)
+                            .floor()
+                            .clamp(0.0, image_width) as u32;
+                        let src_x1 = (((visible_right - left) / width) * image_width)
+                            .ceil()
+                            .clamp(0.0, image_width) as u32;
+                        let src_y0 = (((visible_top - top) / height) * image_height)
+                            .floor()
+                            .clamp(0.0, image_height) as u32;
+                        let src_y1 = (((visible_bottom - top) / height) * image_height)
+                            .ceil()
+                            .clamp(0.0, image_height) as u32;
+                        if src_x1 <= src_x0 || src_y1 <= src_y0 {
+                            return;
+                        }
+                        let tile_x0 = src_x0 / TILE_SIZE;
+                        let tile_x1 = (src_x1 - 1) / TILE_SIZE;
+                        let tile_y0 = src_y0 / TILE_SIZE;
+                        let tile_y1 = (src_y1 - 1) / TILE_SIZE;
+                        for tile_y in tile_y0..=tile_y1 {
+                            for tile_x in tile_x0..=tile_x1 {
+                                let Some(tile) = cached_tile(
+                                    &tile_cache,
+                                    &full_image,
+                                    source_width,
+                                    source_height,
+                                    tile_x,
+                                    tile_y,
+                                ) else {
+                                    continue;
+                                };
+                                let tile_px_x = tile_x * TILE_SIZE;
+                                let tile_px_y = tile_y * TILE_SIZE;
+                                let tile_width = (source_width - tile_px_x).min(TILE_SIZE);
+                                let tile_height = (source_height - tile_px_y).min(TILE_SIZE);
+                                let tile_left =
+                                    left + (tile_px_x as f32 / image_width) * width;
+                                let tile_right = left
+                                    + ((tile_px_x + tile_width) as f32 / image_width) * width;
+                                let tile_top = top + (tile_px_y as f32 / image_height) * height;
+                                let tile_bottom = top
+                                    + ((tile_px_y + tile_height) as f32 / image_height) * height;
+                                let tile_bounds = Bounds {
+                                    origin: point(px(tile_left), px(tile_top)),
+                                    size: size(
+                                        px(tile_right - tile_left),
+                                        px(tile_bottom - tile_top),
+                                    ),
+                                };
+                                let _ = window.paint_image(
+                                    tile_bounds,
+                                    tile_bounds,
+                                    Corners::default(),
+                                    tile,
+                                    0,
+                                    false,
+                                );
+                            }
+                        }
+                    },
+                )
+                .size_full()
+                .into_any_element()
+            } else {
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pixel_scale = window.scale_factor();
+                        let viewport = SizeF {
+                            width: f32::from(bounds.size.width),
+                            height: f32::from(bounds.size.height),
+                        };
+                        let resolved = view::resolve(
+                            state,
+                            viewport,
+                            image_size,
+                            pixel_scale,
+                            allow_upscale,
+                        );
+                        let width = image_size.width * resolved.scale / pixel_scale;
+                        let height = image_size.height * resolved.scale / pixel_scale;
+                        let origin_x = f32::from(bounds.origin.x)
+                            + f32::from(bounds.size.width) / 2.0
+                            + resolved.pan.x
+                            - width / 2.0;
+                        let origin_y = f32::from(bounds.origin.y)
+                            + f32::from(bounds.size.height) / 2.0
+                            + resolved.pan.y
+                            - height / 2.0;
+                        let image_bounds = Bounds {
+                            origin: point(px(origin_x), px(origin_y)),
+                            size: size(px(width), px(height)),
+                        };
+                        let _ = window.paint_image(
+                            bounds,
+                            image_bounds,
+                            Corners::default(),
+                            render_image,
+                            frame_index,
+                            false,
+                        );
+                    },
+                )
+                .size_full()
+                .into_any_element()
             };
             div()
                 .id("lumen-viewer")
@@ -2732,48 +3058,7 @@ impl LumenApp {
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .on_pinch(cx.listener(Self::on_pinch))
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let pixel_scale = window.scale_factor();
-                            let viewport = SizeF {
-                                width: f32::from(bounds.size.width),
-                                height: f32::from(bounds.size.height),
-                            };
-                            let resolved = view::resolve(
-                                state,
-                                viewport,
-                                image_size,
-                                pixel_scale,
-                                allow_upscale,
-                            );
-                            let width = image_size.width * resolved.scale / pixel_scale;
-                            let height = image_size.height * resolved.scale / pixel_scale;
-                            let origin_x = f32::from(bounds.origin.x)
-                                + f32::from(bounds.size.width) / 2.0
-                                + resolved.pan.x
-                                - width / 2.0;
-                            let origin_y = f32::from(bounds.origin.y)
-                                + f32::from(bounds.size.height) / 2.0
-                                + resolved.pan.y
-                                - height / 2.0;
-                            let image_bounds = Bounds {
-                                origin: point(px(origin_x), px(origin_y)),
-                                size: size(px(width), px(height)),
-                            };
-                            let _ = window.paint_image(
-                                bounds,
-                                image_bounds,
-                                Corners::default(),
-                                image,
-                                frame_index,
-                                false,
-                            );
-                        },
-                    )
-                    .size_full(),
-                )
+                .child(canvas_element)
                 .into_any_element()
         } else {
             let content: AnyElement = if let Some(notice) = &self.notice {
@@ -3834,6 +4119,7 @@ fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
 
 struct LoadedImage {
     image: Arc<RenderImage>,
+    preview: Option<Arc<RenderImage>>,
     width: u32,
     height: u32,
     downsampled_from: Option<(u32, u32)>,
@@ -3851,6 +4137,7 @@ fn loaded_from_raster(
     let height = raster.height;
     Ok(LoadedImage {
         image: raster_to_render_image(raster)?,
+        preview: None,
         width,
         height,
         downsampled_from,
@@ -3882,12 +4169,57 @@ fn loaded_from_svg(
     let image_size = image.size(0);
     Ok(LoadedImage {
         image,
+        preview: None,
         width: image_size.width.0.max(0) as u32,
         height: image_size.height.0.max(0) as u32,
         downsampled_from: None,
         format_label,
         file_size,
     })
+}
+
+fn render_image_bytes(image: &RenderImage) -> usize {
+    let size = image.size(0);
+    (size.width.0.max(0) as usize)
+        .saturating_mul(size.height.0.max(0) as usize)
+        .saturating_mul(4)
+        .saturating_mul(image.frame_count().max(1))
+}
+
+fn preview_eligible(image: &RenderImage) -> bool {
+    if image.frame_count() != 1 {
+        return false;
+    }
+    let size = image.size(0);
+    let width = size.width.0.max(0) as u64;
+    let height = size.height.0.max(0) as u64;
+    width.saturating_mul(height) > DISPLAY_PREVIEW_MIN_PIXELS
+        && (width > DISPLAY_PREVIEW_MAX_SIDE as u64 || height > DISPLAY_PREVIEW_MAX_SIDE as u64)
+}
+
+fn build_display_preview(image: &RenderImage) -> Option<Arc<RenderImage>> {
+    if !preview_eligible(image) {
+        return None;
+    }
+    let size = image.size(0);
+    let width = size.width.0.max(0) as u32;
+    let height = size.height.0.max(0) as u32;
+    let bgra = image.as_bytes(0)?;
+    let (preview_width, preview_height, bgra) = resample::area_downscale_bgra(
+        bgra,
+        width,
+        height,
+        DISPLAY_PREVIEW_MAX_SIDE,
+        DISPLAY_PREVIEW_MAX_SIDE,
+    )
+    .ok()?;
+    raster_to_render_image(RasterImage {
+        width: preview_width,
+        height: preview_height,
+        bgra,
+        downsampled_from: None,
+    })
+    .ok()
 }
 
 fn load_preload_image(
@@ -3904,7 +4236,11 @@ fn load_preload_image(
             return Ok(None);
         }
     }
-    load_image(path, svg_renderer).map(Some)
+    let mut loaded = load_image(path, svg_renderer)?;
+    if preview_eligible(&loaded.image) {
+        loaded.preview = build_display_preview(&loaded.image);
+    }
+    Ok(Some(loaded))
 }
 
 fn loaded_from_animation(
@@ -3929,6 +4265,7 @@ fn loaded_from_animation(
     }
     Ok(LoadedImage {
         image: Arc::new(RenderImage::new(frames)),
+        preview: None,
         width,
         height,
         downsampled_from: None,
