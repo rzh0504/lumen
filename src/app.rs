@@ -67,6 +67,9 @@ const BORDERLESS_MIN_WIDTH: f32 = 160.0;
 const BORDERLESS_MIN_HEIGHT: f32 = 120.0;
 const BORDERLESS_MIN_WINDOW_SIDE: f32 = 80.0;
 const BORDERLESS_MAX_WINDOW_PX: f32 = 8192.0;
+const BORDERLESS_NAV_HOT_ZONE: f32 = 72.0;
+const BORDERLESS_NAV_TOP_GUARD: f32 = 56.0;
+const BORDERLESS_NAV_BOTTOM_GUARD: f32 = 16.0;
 const SVG_MIN_LONG_SIDE: u32 = 1024;
 const SVG_MAX_LONG_SIDE: u32 = 4096;
 const SLIDER_WIDTH: f32 = 120.0;
@@ -192,6 +195,12 @@ enum StickerAnchor {
     Cursor(Point<Pixels>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorderlessSide {
+    Prev,
+    Next,
+}
+
 struct Notice {
     message: String,
     error: bool,
@@ -246,6 +255,7 @@ pub struct LumenApp {
     borderless_chrome: Option<(isize, isize)>,
     sticker_drag: Option<Point<Pixels>>,
     borderless_pinned: bool,
+    borderless_hover_side: Option<BorderlessSide>,
     sticker_pending_bounds: Option<Bounds<Pixels>>,
     sticker_resize_scheduled: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
@@ -328,6 +338,7 @@ impl LumenApp {
             borderless_chrome: None,
             sticker_drag: None,
             borderless_pinned: true,
+            borderless_hover_side: None,
             sticker_pending_bounds: None,
             sticker_resize_scheduled: false,
             thumbs: HashMap::new(),
@@ -577,6 +588,7 @@ impl LumenApp {
         self.sticker_drag = None;
         self.slider_drag = false;
         self.sticker_pending_bounds = None;
+        self.borderless_hover_side = None;
         if borderless {
             self.preview = None;
             self.borderless_pinned = true;
@@ -2570,6 +2582,24 @@ impl LumenApp {
             if self.filmstrip_visible {
                 self.filmstrip_visible = false;
             }
+            let viewport = window.viewport_size();
+            let width = f32::from(viewport.width);
+            let height = f32::from(viewport.height);
+            let x = f32::from(event.position.x);
+            let y = f32::from(event.position.y);
+            let in_vertical_range =
+                y >= BORDERLESS_NAV_TOP_GUARD && y <= height - BORDERLESS_NAV_BOTTOM_GUARD;
+            let side = if in_vertical_range && x <= BORDERLESS_NAV_HOT_ZONE {
+                Some(BorderlessSide::Prev)
+            } else if in_vertical_range && x >= width - BORDERLESS_NAV_HOT_ZONE {
+                Some(BorderlessSide::Next)
+            } else {
+                None
+            };
+            if side != self.borderless_hover_side {
+                self.borderless_hover_side = side;
+                cx.notify();
+            }
             return;
         }
         let origin = self.viewer_origin(window);
@@ -3699,6 +3729,33 @@ impl Render for LumenApp {
                             ),
                     );
                 }
+                if window.is_window_hovered() {
+                    let has_multiple = self.entries.len() > 1;
+                    let show_prev = has_multiple
+                        && self.index > 0
+                        && matches!(self.borderless_hover_side, Some(BorderlessSide::Prev));
+                    let show_next = has_multiple
+                        && self.index + 1 < self.entries.len()
+                        && matches!(self.borderless_hover_side, Some(BorderlessSide::Next));
+                    if show_prev {
+                        root = root.child(borderless_nav_button(
+                            "borderless-prev",
+                            ICON_CHEVRON_LEFT,
+                            -1,
+                            true,
+                            cx,
+                        ));
+                    }
+                    if show_next {
+                        root = root.child(borderless_nav_button(
+                            "borderless-next",
+                            ICON_CHEVRON_RIGHT,
+                            1,
+                            false,
+                            cx,
+                        ));
+                    }
+                }
             } else {
                 let bottom_bar = self.render_bottom_bar(window, cx);
                 root = root.child(bottom_bar);
@@ -4029,6 +4086,43 @@ fn icon_button(
                 .size(px(15.))
                 .text_color(rgb(palette().text_secondary)),
         )
+}
+
+fn borderless_nav_button(
+    id: &'static str,
+    icon: &'static str,
+    delta: isize,
+    left: bool,
+    cx: &mut Context<LumenApp>,
+) -> Div {
+    let container = if left {
+        div().absolute().top_0().bottom_0().left(px(10.))
+    } else {
+        div().absolute().top_0().bottom_0().right(px(10.))
+    };
+    container.flex().items_center().child(
+        div()
+            .id(id)
+            .w(px(34.))
+            .h(px(60.))
+            .rounded(px(5.))
+            .bg(rgb(0x000000).opacity(0.45))
+            .hover(|style| style.bg(rgb(0x000000).opacity(0.7)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .occlude()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.step(delta, cx);
+            }))
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(18.))
+                    .text_color(rgb(palette().text)),
+            ),
+    )
 }
 
 fn window_control_button(

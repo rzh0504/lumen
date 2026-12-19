@@ -22,6 +22,7 @@ pub const ICON_MAXIMIZE: &str = "icons/maximize.svg";
 pub const ICON_RESTORE: &str = "icons/restore.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_CHEVRON_LEFT: &str = "icons/chevron-left.svg";
+pub const ICON_CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const ICON_FULLSCREEN: &str = "icons/fullscreen.svg";
 pub const ICON_CHECK_CIRCLE: &str = "icons/check-circle.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
@@ -48,6 +49,7 @@ const MAXIMIZE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const RESTORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8.5" width="11.5" height="11.5" rx="1.2"/><path d="M8 8.5V5.8A1.8 1.8 0 0 1 9.8 4h8.4A1.8 1.8 0 0 1 20 5.8v8.4a1.8 1.8 0 0 1-1.8 1.8h-2.7"/></svg>"##;
 const CHEVRON_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
 const CHEVRON_LEFT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"/></svg>"##;
+const CHEVRON_RIGHT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>"##;
 const FULLSCREEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>"##;
 const CHECK_CIRCLE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.4 2.4 4.6-5.2"/></svg>"##;
 const CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>"##;
@@ -79,6 +81,7 @@ impl AssetSource for Assets {
             ICON_RESTORE => RESTORE,
             ICON_CHEVRON_DOWN => CHEVRON_DOWN,
             ICON_CHEVRON_LEFT => CHEVRON_LEFT,
+            ICON_CHEVRON_RIGHT => CHEVRON_RIGHT,
             ICON_FULLSCREEN => FULLSCREEN,
             ICON_CHECK_CIRCLE => CHECK_CIRCLE,
             ICON_CHECK => CHECK,
