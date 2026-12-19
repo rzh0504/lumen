@@ -3752,7 +3752,11 @@ impl Render for LumenApp {
                                     .cursor_pointer()
                                     .occlude()
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.exit_borderless_by_user(window, cx);
+                                        if this.settings.borderless_mode {
+                                            close_window(window);
+                                        } else {
+                                            this.exit_borderless_by_user(window, cx);
+                                        }
                                     }))
                                     .child(
                                         svg()
