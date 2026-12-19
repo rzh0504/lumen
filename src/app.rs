@@ -52,6 +52,7 @@ pub(super) const BOTTOM_BAR_HEIGHT: f32 = 52.0;
 pub(super) const FILMSTRIP_HEIGHT: f32 = 60.0;
 const ZOOM_KEY_FACTOR: f32 = 1.25;
 const THUMB_WORKERS: usize = 2;
+const WEBM_HEAD_FRAMES: usize = 90;
 const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
@@ -1271,19 +1272,39 @@ impl LumenApp {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             if staged {
-                let still_path = path.clone();
-                let still_svg = svg_renderer.clone();
-                let still_task = executor.spawn_with_priority(Priority::High, async move {
-                    load_still_image(&still_path, still_svg)
-                });
-                let still = still_task.await;
-                let updated = this.update(cx, |this, cx| {
-                    if let Ok(loaded) = still {
-                        this.on_still_decoded(path.clone(), loaded, cx);
+                if formats::is_webm(&path) {
+                    let head_path = path.clone();
+                    let head_task = executor.spawn_with_priority(Priority::High, async move {
+                        load_webm_head_image(&head_path)
+                    });
+                    let head = head_task.await;
+                    let continue_full = match head {
+                        Ok((loaded, finished)) => this
+                            .update(cx, |this, cx| {
+                                this.on_staged_decoded(path.clone(), loaded, finished, cx);
+                                !finished
+                            })
+                            .unwrap_or(false),
+                        Err(_) => true,
+                    };
+                    if !continue_full {
+                        return;
                     }
-                });
-                if updated.is_err() {
-                    return;
+                } else {
+                    let still_path = path.clone();
+                    let still_svg = svg_renderer.clone();
+                    let still_task = executor.spawn_with_priority(Priority::High, async move {
+                        load_still_image(&still_path, still_svg)
+                    });
+                    let still = still_task.await;
+                    let updated = this.update(cx, |this, cx| {
+                        if let Ok(loaded) = still {
+                            this.on_still_decoded(path.clone(), loaded, cx);
+                        }
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
                 }
             }
             let full_path = path.clone();
@@ -1295,6 +1316,52 @@ impl LumenApp {
             let _ = this.update(cx, |this, cx| this.on_decoded(path, result, cx));
         })
         .detach();
+    }
+
+    fn on_staged_decoded(
+        &mut self,
+        path: PathBuf,
+        loaded: LoadedImage,
+        finished: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if finished {
+            self.in_flight.remove(&path);
+        }
+        if self.cache.contains_key(&path) {
+            return;
+        }
+        let is_target = self.target.as_deref() == Some(path.as_path());
+        let LoadedImage {
+            image,
+            width,
+            height,
+            downsampled_from,
+            format_label,
+            file_size,
+        } = loaded;
+        self.cache_insert(
+            path.clone(),
+            image.clone(),
+            width,
+            height,
+            downsampled_from,
+            format_label.clone(),
+            file_size,
+            cx,
+        );
+        if is_target {
+            self.apply_displayed(
+                path,
+                image,
+                width,
+                height,
+                downsampled_from,
+                format_label,
+                file_size,
+                cx,
+            );
+        }
     }
 
     fn on_still_decoded(&mut self, path: PathBuf, loaded: LoadedImage, cx: &mut Context<Self>) {
@@ -1411,11 +1478,13 @@ impl LumenApp {
             .is_some_and(|displayed| displayed.path == path);
         self.preview = None;
         if same {
+            let new_frame_count = image.frame_count().max(1);
             let upgrade = self
                 .displayed
                 .as_ref()
-                .is_some_and(|displayed| displayed.image.frame_count() <= 1 && image.frame_count() > 1);
+                .is_some_and(|displayed| new_frame_count > displayed.image.frame_count());
             if upgrade {
+                let resume_frame = self.anim_frame;
                 if let Some(displayed) = self.displayed.as_mut() {
                     displayed.image = image;
                     displayed.width = width;
@@ -1424,7 +1493,7 @@ impl LumenApp {
                     displayed.format_label = format_label;
                     displayed.file_size = file_size;
                 }
-                self.anim_frame = 0;
+                self.anim_frame = resume_frame % new_frame_count;
                 self.anim_generation += 1;
                 self.anim_running = false;
                 self.sync_animation(cx);
@@ -3838,6 +3907,52 @@ fn load_preload_image(
     load_image(path, svg_renderer).map(Some)
 }
 
+fn loaded_from_animation(
+    animation: decode::Animation,
+    format_label: String,
+    file_size: u64,
+) -> Result<LoadedImage> {
+    let first = animation.frames.first().context("动画没有帧")?;
+    let width = first.image.width;
+    let height = first.image.height;
+    let mut frames = Vec::with_capacity(animation.frames.len());
+    for frame in animation.frames {
+        let buffer =
+            image::RgbaImage::from_raw(frame.image.width, frame.image.height, frame.image.bgra)
+                .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
+        frames.push(image::Frame::from_parts(
+            buffer,
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(frame.delay_ms, 1),
+        ));
+    }
+    Ok(LoadedImage {
+        image: Arc::new(RenderImage::new(frames)),
+        width,
+        height,
+        downsampled_from: None,
+        format_label,
+        file_size,
+    })
+}
+
+fn load_webm_head_image(path: &Path) -> Result<(LoadedImage, bool)> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
+    let file_size = metadata.len();
+    let format_label = format_label(path);
+    let (decoded, finished) = decode::decode_webm_head(path, WEBM_HEAD_FRAMES)?;
+    let loaded = match decoded {
+        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size)?,
+        DecodedFile::Animation(animation) => {
+            loaded_from_animation(animation, format_label, file_size)?
+        }
+        DecodedFile::Svg(_) => anyhow::bail!("WebM 不应解码为 SVG"),
+    };
+    Ok((loaded, finished))
+}
+
 fn load_still_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
     let metadata =
         std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
@@ -3860,32 +3975,7 @@ fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
     match decode::decode_file(path)? {
         DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
         DecodedFile::Animation(animation) => {
-            let first = animation.frames.first().context("动画没有帧")?;
-            let width = first.image.width;
-            let height = first.image.height;
-            let mut frames = Vec::with_capacity(animation.frames.len());
-            for frame in animation.frames {
-                let buffer = image::RgbaImage::from_raw(
-                    frame.image.width,
-                    frame.image.height,
-                    frame.image.bgra,
-                )
-                .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
-                frames.push(image::Frame::from_parts(
-                    buffer,
-                    0,
-                    0,
-                    image::Delay::from_numer_denom_ms(frame.delay_ms, 1),
-                ));
-            }
-            Ok(LoadedImage {
-                image: Arc::new(RenderImage::new(frames)),
-                width,
-                height,
-                downsampled_from: None,
-                format_label,
-                file_size,
-            })
+            loaded_from_animation(animation, format_label, file_size)
         }
         DecodedFile::Svg(bytes) => {
             loaded_from_svg(&bytes, &svg_renderer, format_label, file_size)

@@ -4,11 +4,21 @@ use anyhow::{Result, bail};
 
 use super::decode::RasterImage;
 
+pub struct WebmChunk {
+    pub frames: Vec<(RasterImage, u32)>,
+    pub reached_end: bool,
+}
+
 /// WebM is decoded through Windows Media Foundation (requires the Web Media Extensions).
 pub fn decode_frames(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+    decode_chunk(path, max_frames).map(|chunk| chunk.frames)
+}
+
+/// Decodes up to `max_frames`; `reached_end` tells whether more frames exist.
+pub fn decode_chunk(path: &Path, max_frames: usize) -> Result<WebmChunk> {
     #[cfg(windows)]
     {
-        imp::decode_frames(path, max_frames)
+        imp::decode_chunk(path, max_frames)
     }
     #[cfg(not(windows))]
     {
@@ -36,7 +46,7 @@ mod imp {
     const MAX_WEBM_FRAMES: usize = 1200;
     const MAX_WEBM_BYTES: usize = 256 * 1024 * 1024;
 
-    pub fn decode_frames(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+    pub fn decode_chunk(path: &Path, max_frames: usize) -> Result<WebmChunk> {
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let result = decode_with_mf(path, max_frames);
         if com_initialized {
@@ -45,7 +55,7 @@ mod imp {
         result
     }
 
-    fn decode_with_mf(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+    fn decode_with_mf(path: &Path, max_frames: usize) -> Result<WebmChunk> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_LITE)
                 .map_err(|err| anyhow::anyhow!("Media Foundation 初始化失败：{err}"))?;
@@ -57,7 +67,7 @@ mod imp {
         result
     }
 
-    fn decode_inner(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage, u32)>> {
+    fn decode_inner(path: &Path, max_frames: usize) -> Result<WebmChunk> {
         let max_frames = max_frames.clamp(1, MAX_WEBM_FRAMES);
         unsafe {
             let mut attributes: Option<IMFAttributes> = None;
@@ -121,6 +131,7 @@ mod imp {
 
             let mut frames: Vec<(RasterImage, u32)> = Vec::new();
             let mut total_bytes = 0usize;
+            let mut reached_end = false;
             let mut last_timestamp: Option<i64> = None;
             while frames.len() < max_frames {
                 let mut actual_stream = 0u32;
@@ -138,6 +149,7 @@ mod imp {
                     )
                     .map_err(|err| anyhow::anyhow!("读取 WebM 帧失败：{err}"))?;
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    reached_end = true;
                     break;
                 }
                 let Some(sample) = sample else {
@@ -191,12 +203,16 @@ mod imp {
                 let _ = buffer.Unlock();
                 let image = frame?;
                 if !frames.is_empty() && total_bytes + frame_bytes > MAX_WEBM_BYTES {
+                    reached_end = true;
                     break;
                 }
                 total_bytes += frame_bytes;
                 frames.push((image, frame_delay));
             }
-            Ok(frames)
+            Ok(WebmChunk {
+                frames,
+                reached_end,
+            })
         }
     }
 }

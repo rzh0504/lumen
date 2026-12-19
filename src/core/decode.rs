@@ -159,7 +159,19 @@ fn decode_webm_file(path: &Path, allow_animation: bool) -> Result<DecodedFile> {
     } else {
         1
     };
-    let mut frames = super::webm::decode_frames(path, max_frames)?;
+    let frames = super::webm::decode_frames(path, max_frames)?;
+    decoded_from_webm_frames(frames)
+}
+
+/// Decodes the leading WebM frames so playback can start before the full file
+/// is decoded. Returns whether the end of the stream was reached.
+pub fn decode_webm_head(path: &Path, max_frames: usize) -> Result<(DecodedFile, bool)> {
+    let chunk = super::webm::decode_chunk(path, max_frames)?;
+    let finished = chunk.reached_end;
+    Ok((decoded_from_webm_frames(chunk.frames)?, finished))
+}
+
+fn decoded_from_webm_frames(mut frames: Vec<(RasterImage, u32)>) -> Result<DecodedFile> {
     if frames.is_empty() {
         bail!("没有可解码的视频帧");
     }
