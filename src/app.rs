@@ -156,6 +156,9 @@ pub struct LumenApp {
     drag: Option<DragState>,
     anim_frame: usize,
     anim_generation: u64,
+    anim_running: bool,
+    window_active: bool,
+    window_visible: bool,
     menu_open: bool,
     notice_generation: u64,
     borderless_return_bounds: Option<Bounds<Pixels>>,
@@ -227,6 +230,9 @@ impl LumenApp {
             drag: None,
             anim_frame: 0,
             anim_generation: 0,
+            anim_running: false,
+            window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
             menu_open: false,
             notice_generation: 0,
             borderless_return_bounds: None,
@@ -249,6 +255,16 @@ impl LumenApp {
         if let Some(server) = server {
             app.listen_for_instances(server, window, cx);
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            this.sync_animation(cx);
+        })
+        .detach();
+        cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+            this.window_visible = visibility.is_visible();
+            this.sync_animation(cx);
+        })
+        .detach();
         if let Some(path) = initial {
             app.open_path(path, cx);
         }
@@ -879,6 +895,7 @@ impl LumenApp {
         self.filmstrip_visible = false;
         self.load_font_names(cx);
         self.refresh_thumb_cache_stats();
+        self.sync_animation(cx);
         cx.notify();
     }
 
@@ -917,6 +934,7 @@ impl LumenApp {
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.sync_animation(cx);
         cx.notify();
     }
 
@@ -935,12 +953,12 @@ impl LumenApp {
             self.evict_cache(cx);
         }
         if old.autoplay_animation != self.settings.autoplay_animation {
-            if self.settings.autoplay_animation {
-                self.start_animation(cx);
-            } else {
+            if !self.settings.autoplay_animation {
                 self.anim_generation += 1;
+                self.anim_running = false;
                 self.anim_frame = 0;
             }
+            self.sync_animation(cx);
         }
         if old.preload_neighbors != self.settings.preload_neighbors
             && self.settings.preload_neighbors
@@ -1240,7 +1258,6 @@ impl LumenApp {
             .as_ref()
             .is_some_and(|displayed| displayed.path == path);
         if !same {
-            let animated = image.frame_count() > 1;
             self.displayed = Some(Displayed {
                 path,
                 image,
@@ -1266,9 +1283,8 @@ impl LumenApp {
             self.zoom_menu_open = false;
             self.anim_frame = 0;
             self.anim_generation += 1;
-            if animated && self.settings.autoplay_animation {
-                self.start_animation(cx);
-            }
+            self.anim_running = false;
+            self.sync_animation(cx);
             if self.borderless {
                 self.note_borderless_activity(cx);
                 let handle = self.window_handle;
@@ -1289,20 +1305,48 @@ impl LumenApp {
         cx.notify();
     }
 
+    fn sync_animation(&mut self, cx: &mut Context<Self>) {
+        let frame_count = self
+            .displayed
+            .as_ref()
+            .map(|displayed| displayed.image.frame_count())
+            .unwrap_or(0);
+        let should_run = frame_count > 1
+            && self.settings.autoplay_animation
+            && !self.settings_open
+            && self.window_active
+            && self.window_visible
+            && !cx.reduce_motion();
+        if should_run {
+            self.start_animation(cx);
+        } else if self.anim_running {
+            self.anim_generation += 1;
+            self.anim_running = false;
+        }
+    }
+
     fn start_animation(&mut self, cx: &mut Context<Self>) {
         let frame_count = self
             .displayed
             .as_ref()
             .map(|displayed| displayed.image.frame_count())
             .unwrap_or(0);
-        if frame_count <= 1 || !self.settings.autoplay_animation {
+        if frame_count <= 1
+            || !self.settings.autoplay_animation
+            || self.settings_open
+            || !self.window_active
+            || !self.window_visible
+            || cx.reduce_motion()
+            || self.anim_running
+        {
             return;
         }
+        self.anim_running = true;
         let generation = self.anim_generation;
         cx.spawn(async move |this, cx| {
             loop {
-                let delay = match this.update(cx, |this, _cx| {
-                    if this.anim_generation != generation {
+                let delay = match this.update(cx, |this, cx| {
+                    if this.anim_generation != generation || cx.reduce_motion() {
                         return None;
                     }
                     let displayed = this.displayed.as_ref()?;
@@ -1324,7 +1368,7 @@ impl LumenApp {
                 };
                 cx.background_executor().timer(delay).await;
                 let advanced = this.update(cx, |this, cx| {
-                    if this.anim_generation != generation {
+                    if this.anim_generation != generation || cx.reduce_motion() {
                         return false;
                     }
                     let Some(displayed) = this.displayed.as_ref() else {
@@ -1339,6 +1383,11 @@ impl LumenApp {
                     true
                 });
                 if !matches!(advanced, Ok(true)) {
+                    let _ = this.update(cx, |this, _| {
+                        if this.anim_generation == generation {
+                            this.anim_running = false;
+                        }
+                    });
                     break;
                 }
             }
