@@ -134,6 +134,7 @@ pub struct LumenApp {
     settings_open: bool,
     settings_section: SettingsSection,
     thumb_cache_stats: Option<(usize, u64)>,
+    thumb_stats_generation: u64,
     last_viewport_width: f32,
     slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     slider_drag: bool,
@@ -208,6 +209,7 @@ impl LumenApp {
             settings_open: false,
             settings_section: SettingsSection::General,
             thumb_cache_stats: None,
+            thumb_stats_generation: 0,
             last_viewport_width: 1120.0,
             slider_bounds: Rc::new(RefCell::new(None)),
             slider_drag: false,
@@ -893,8 +895,7 @@ impl LumenApp {
         self.drag = None;
         self.slider_drag = false;
         self.filmstrip_visible = false;
-        self.load_font_names(cx);
-        self.refresh_thumb_cache_stats();
+        self.refresh_thumb_cache_stats(cx);
         self.sync_animation(cx);
         cx.notify();
     }
@@ -938,8 +939,26 @@ impl LumenApp {
         cx.notify();
     }
 
-    fn refresh_thumb_cache_stats(&mut self) {
-        self.thumb_cache_stats = Some(thumbs::cache_stats(&self.thumb_cache_dir));
+    fn refresh_thumb_cache_stats(&mut self, cx: &mut Context<Self>) {
+        self.thumb_stats_generation += 1;
+        let generation = self.thumb_stats_generation;
+        let dir = self.thumb_cache_dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { thumbs::cache_stats(&dir) });
+        cx.spawn(async move |this, cx| {
+            let stats = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.thumb_stats_generation != generation {
+                    return;
+                }
+                this.thumb_cache_stats = Some(stats);
+                if this.settings_open && this.settings_section == SettingsSection::Performance {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn mutate_settings(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut Settings)) {
@@ -969,14 +988,30 @@ impl LumenApp {
     }
 
     fn clear_thumb_cache(&mut self, cx: &mut Context<Self>) {
-        let removed = thumbs::clear_cache(&self.thumb_cache_dir);
-        self.refresh_thumb_cache_stats();
-        let message = if removed == 0 {
-            "缩略图缓存已是空的".to_string()
-        } else {
-            format!("已清理 {removed} 个缩略图缓存文件")
-        };
-        self.set_info_notice(message, cx);
+        self.thumb_stats_generation += 1;
+        let generation = self.thumb_stats_generation;
+        let dir = self.thumb_cache_dir.clone();
+        let task = cx.background_executor().spawn(async move {
+            let removed = thumbs::clear_cache(&dir);
+            let stats = thumbs::cache_stats(&dir);
+            (removed, stats)
+        });
+        cx.spawn(async move |this, cx| {
+            let (removed, stats) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.thumb_stats_generation != generation {
+                    return;
+                }
+                this.thumb_cache_stats = Some(stats);
+                let message = if removed == 0 {
+                    "缩略图缓存已是空的".to_string()
+                } else {
+                    format!("已清理 {removed} 个缩略图缓存文件")
+                };
+                this.set_info_notice(message, cx);
+            });
+        })
+        .detach();
     }
 
     fn on_drop_paths(

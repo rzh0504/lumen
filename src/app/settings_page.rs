@@ -206,6 +206,9 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .text_color(rgb(palette().text))
         .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+            if !this.font_list_open {
+                this.load_font_names(cx);
+            }
             this.font_list_open = !this.font_list_open;
             cx.notify();
         }))
@@ -379,7 +382,10 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 
 fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     let cache_budget = app.settings.cache_budget_mb;
-    let (thumb_files, thumb_bytes) = app.thumb_cache_stats.unwrap_or((0, 0));
+    let cache_summary = match app.thumb_cache_stats {
+        Some((files, bytes)) => format!("{files} 个文件 · {}", format_bytes(bytes)),
+        None => "正在统计…".to_string(),
+    };
     let cache_options: Vec<(&'static str, bool, ClickHandler)> = [
         ("128 MB", 128u32),
         ("256 MB", 256),
@@ -410,11 +416,7 @@ fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(section_label("缩略图"))
         .child(group(vec![row(
             "缩略图磁盘缓存",
-            format!(
-                "{} 个文件 · {}，位于 %LOCALAPPDATA%\\lumen\\thumbs",
-                thumb_files,
-                format_bytes(thumb_bytes)
-            ),
+            format!("{cache_summary}，位于 %LOCALAPPDATA%\\lumen\\thumbs"),
             button(
                 "set-clear-thumbs",
                 "清理缓存",
