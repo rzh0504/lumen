@@ -300,15 +300,48 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
         JpegScale::SevenEighths,
     ];
 
-    let options = DecoderOptions::default()
-        .set_strict_mode(false)
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX)
-        .jpeg_set_out_colorspace(ColorSpace::BGRA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    enum PixelLayout {
+        Bgra,
+        Rgba,
+        Rgb,
+    }
+
+    fn jpeg_decoder(
+        bytes: &[u8],
+        colorspace: ColorSpace,
+    ) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
+        let options = DecoderOptions::default()
+            .set_strict_mode(false)
+            .set_max_width(usize::MAX)
+            .set_max_height(usize::MAX)
+            .jpeg_set_out_colorspace(colorspace);
+        zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+    }
+
+    let mut decoder = jpeg_decoder(bytes, ColorSpace::BGRA);
     decoder
         .decode_headers()
         .map_err(|err| anyhow!("JPEG 头部解析失败：{err:?}"))?;
+    let input_colorspace = decoder
+        .input_colorspace()
+        .unwrap_or(ColorSpace::YCbCr);
+    let layout = match input_colorspace {
+        ColorSpace::YCbCr => PixelLayout::Bgra,
+        ColorSpace::RGB => {
+            decoder = jpeg_decoder(bytes, ColorSpace::RGB);
+            decoder
+                .decode_headers()
+                .map_err(|err| anyhow!("JPEG 头部解析失败：{err:?}"))?;
+            PixelLayout::Rgb
+        }
+        _ => {
+            decoder = jpeg_decoder(bytes, ColorSpace::RGBA);
+            decoder
+                .decode_headers()
+                .map_err(|err| anyhow!("JPEG 头部解析失败：{err:?}"))?;
+            PixelLayout::Rgba
+        }
+    };
     let (source_width, source_height) = decoder
         .dimensions()
         .ok_or_else(|| anyhow!("读取 JPEG 尺寸失败"))?;
@@ -361,7 +394,7 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
         downsampled_from = Some((oriented_width, oriented_height));
     }
 
-    let (mut width, mut height, mut bgra) = if let Some(scale) = chosen_scale {
+    let (width, height, buffer) = if let Some(scale) = chosen_scale {
         let (width, height) = decoder
             .scaled_dimensions(scale)
             .context("无法计算 JPEG 缩放尺寸")?;
@@ -384,6 +417,30 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
         (source_width, source_height, buffer)
     };
 
+    let mut bgra = match layout {
+        PixelLayout::Bgra => buffer,
+        PixelLayout::Rgba => {
+            let mut buffer = buffer;
+            for pixel in buffer.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            buffer
+        }
+        PixelLayout::Rgb => {
+            let mut out = vec![0u8; width as usize * height as usize * 4];
+            let src_pixels = buffer.as_chunks::<3>().0;
+            let dst_pixels = out.as_chunks_mut::<4>().0;
+            for (src, dst) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            out
+        }
+    };
+
+    let (mut width, mut height) = (width, height);
     if orientation != Orientation::NoTransforms {
         // The buffer is already BGRA; orientation only moves pixels, so the
         // RgbaImage container can be used purely for its geometry transforms.
@@ -494,6 +551,40 @@ mod tests {
         bytes
     }
 
+    fn gray_jpeg_bytes(width: u32, height: u32, luma: u8) -> Vec<u8> {
+        let image = image::GrayImage::from_pixel(width, height, image::Luma([luma]));
+        let mut bytes = Vec::new();
+        DynamicImage::ImageLuma8(image)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+            .unwrap();
+        bytes
+    }
+
+    fn with_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+
+        let mut out = Vec::with_capacity(jpeg.len() + app1.len() + 4);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
     #[test]
     fn decodes_png_to_bgra() {
         let decoded = decode_raster(&png_bytes([10, 20, 30, 255])).unwrap();
@@ -511,6 +602,27 @@ mod tests {
         assert_eq!(pixel[3], 255);
         assert!(pixel[0] < 110, "blue channel should be low: {pixel:?}");
         assert!(pixel[1] < 100, "green channel should be low: {pixel:?}");
+        assert!(pixel[2] > 150, "red channel should be high: {pixel:?}");
+    }
+
+    #[test]
+    fn decodes_grayscale_and_exif_rotated_jpeg() {
+        let gray = decode_raster(&gray_jpeg_bytes(24, 16, 128)).unwrap();
+        assert_eq!((gray.width, gray.height), (24, 16));
+        let pixel = &gray.bgra[0..4];
+        assert_eq!(pixel[3], 255);
+        assert!(
+            pixel[0].abs_diff(128) <= 8
+                && pixel[1].abs_diff(128) <= 8
+                && pixel[2].abs_diff(128) <= 8,
+            "expected mid gray: {pixel:?}"
+        );
+
+        let rotated = with_exif_orientation(&jpeg_bytes(32, 16, [200, 40, 60]), 6);
+        let decoded = decode_raster(&rotated).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 32));
+        let pixel = &decoded.bgra[0..4];
+        assert_eq!(pixel[3], 255);
         assert!(pixel[2] > 150, "red channel should be high: {pixel:?}");
     }
 
