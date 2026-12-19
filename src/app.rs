@@ -2019,7 +2019,9 @@ impl LumenApp {
         let mut victims: Vec<(u64, PathBuf)> = self
             .cache
             .iter()
-            .filter(|(path, _)| pinned.as_ref() != Some(*path))
+            .filter(|(path, _)| {
+                pinned.as_ref() != Some(*path) && self.target.as_ref() != Some(*path)
+            })
             .map(|(path, entry)| (entry.last_used, path.clone()))
             .collect();
         victims.sort_unstable_by_key(|(last_used, _)| *last_used);
