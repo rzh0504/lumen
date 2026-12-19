@@ -57,6 +57,7 @@ const DISPLAY_PREVIEW_MAX_SIDE: u32 = 2560;
 const DISPLAY_PREVIEW_MIN_PIXELS: u64 = 17_000_000;
 const TILE_SIZE: u32 = 512;
 const MAX_CACHED_TILES: usize = 64;
+const MAX_TILED_VISIBLE: u32 = 48;
 const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
@@ -66,7 +67,6 @@ const BORDERLESS_MIN_WIDTH: f32 = 160.0;
 const BORDERLESS_MIN_HEIGHT: f32 = 120.0;
 const BORDERLESS_MIN_WINDOW_SIDE: f32 = 80.0;
 const BORDERLESS_MAX_WINDOW_PX: f32 = 8192.0;
-const BORDERLESS_CONTROLS_HIDE_MS: u64 = 3000;
 const SVG_MIN_LONG_SIDE: u32 = 1024;
 const SVG_MAX_LONG_SIDE: u32 = 4096;
 const SLIDER_WIDTH: f32 = 120.0;
@@ -245,10 +245,7 @@ pub struct LumenApp {
     borderless_pending: bool,
     borderless_chrome: Option<(isize, isize)>,
     sticker_drag: Option<Point<Pixels>>,
-    borderless_controls_visible: bool,
-    borderless_controls_hovered: bool,
-    borderless_last_activity: Instant,
-    borderless_hide_running: bool,
+    borderless_pinned: bool,
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_failed: HashSet<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
@@ -328,10 +325,7 @@ impl LumenApp {
             borderless_pending: false,
             borderless_chrome: None,
             sticker_drag: None,
-            borderless_controls_visible: false,
-            borderless_controls_hovered: false,
-            borderless_last_activity: Instant::now(),
-            borderless_hide_running: false,
+            borderless_pinned: true,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_queue: VecDeque::new(),
@@ -578,9 +572,9 @@ impl LumenApp {
         self.drag = None;
         self.sticker_drag = None;
         self.slider_drag = false;
-        self.borderless_controls_hovered = false;
         if borderless {
             self.preview = None;
+            self.borderless_pinned = true;
             let (return_bounds, maximized) = match window.window_bounds() {
                 WindowBounds::Maximized(bounds) => (bounds, true),
                 WindowBounds::Windowed(bounds) => (bounds, false),
@@ -614,8 +608,6 @@ impl LumenApp {
             self.borderless_chrome = enter_sticker_chrome(window);
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             self.borderless = true;
-            self.borderless_controls_visible = true;
-            self.borderless_last_activity = Instant::now();
             self.pan = PointF::default();
             self.notice = None;
             if let Some(scale) = keep_fixed_scale {
@@ -625,11 +617,9 @@ impl LumenApp {
                 self.zoom = ZoomMode::Fit;
                 self.fit_borderless_window(window, cx);
             }
-            self.ensure_borderless_hide(cx);
         } else {
             self.borderless = false;
             self.borderless_fit_area = None;
-            self.borderless_controls_visible = false;
             self.restore_borderless_window(window, cx);
             self.notice = None;
         }
@@ -911,72 +901,13 @@ impl LumenApp {
         .detach();
     }
 
-    fn note_borderless_activity(&mut self, cx: &mut Context<Self>) {
+    fn toggle_borderless_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.borderless {
             return;
         }
-        self.borderless_last_activity = Instant::now();
-        if !self.borderless_controls_visible {
-            self.borderless_controls_visible = true;
-            cx.notify();
-        }
-        self.ensure_borderless_hide(cx);
-    }
-
-    fn ensure_borderless_hide(&mut self, cx: &mut Context<Self>) {
-        if self.borderless_hide_running || !self.borderless {
-            return;
-        }
-        self.borderless_hide_running = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                let keep_going = this.update(cx, |this, cx| {
-                    if !this.borderless || !this.borderless_controls_visible {
-                        this.borderless_hide_running = false;
-                        return false;
-                    }
-                    if this.borderless_controls_hovered
-                        || this.menu_open
-                        || this.zoom_menu_open
-                        || this.slider_drag
-                    {
-                        this.borderless_last_activity = Instant::now();
-                        return true;
-                    }
-                    if this.borderless_last_activity.elapsed()
-                        >= Duration::from_millis(BORDERLESS_CONTROLS_HIDE_MS)
-                    {
-                        this.borderless_controls_visible = false;
-                        this.borderless_hide_running = false;
-                        cx.notify();
-                        return false;
-                    }
-                    true
-                });
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn on_borderless_hover(
-        &mut self,
-        hovered: &bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.borderless {
-            return;
-        }
-        self.borderless_controls_hovered = *hovered;
-        if *hovered {
-            self.note_borderless_activity(cx);
-        }
+        self.borderless_pinned = !self.borderless_pinned;
+        set_sticker_topmost(window, self.borderless_pinned);
+        cx.notify();
     }
 
     fn on_toggle_fullscreen(
@@ -1608,7 +1539,6 @@ impl LumenApp {
             self.anim_running = false;
             self.sync_animation(cx);
             if self.borderless {
-                self.note_borderless_activity(cx);
                 let handle = self.window_handle;
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |this, window, cx| {
@@ -2300,7 +2230,6 @@ impl LumenApp {
     fn zoom_at_center(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
         if self.borderless {
             if self.zoom_sticker_at(factor, None, window, cx) {
-                self.note_borderless_activity(cx);
                 cx.notify();
             }
             return;
@@ -2344,9 +2273,6 @@ impl LumenApp {
         );
         self.zoom = next.zoom;
         self.pan = next.pan;
-        if self.borderless {
-            self.note_borderless_activity(cx);
-        }
         cx.notify();
     }
 
@@ -2394,7 +2320,6 @@ impl LumenApp {
         }
         if self.borderless {
             if self.set_sticker_zoom(ZoomMode::Fit, window, cx) {
-                self.note_borderless_activity(cx);
                 cx.notify();
             }
         } else {
@@ -2408,7 +2333,6 @@ impl LumenApp {
         }
         if self.borderless {
             if self.set_sticker_zoom(ZoomMode::Fixed(1.0), window, cx) {
-                self.note_borderless_activity(cx);
                 cx.notify();
             }
         } else {
@@ -2438,7 +2362,6 @@ impl LumenApp {
                     ZoomMode::Fixed(_) => ZoomMode::Fit,
                 };
                 if self.set_sticker_zoom(target, window, cx) {
-                    self.note_borderless_activity(cx);
                     cx.notify();
                 }
                 return;
@@ -2559,9 +2482,6 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
-            if self.borderless {
-                self.note_borderless_activity(cx);
-            }
             cx.notify();
         }
     }
@@ -2574,9 +2494,6 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
-            if self.borderless {
-                self.note_borderless_activity(cx);
-            }
             cx.notify();
         }
     }
@@ -2614,7 +2531,6 @@ impl LumenApp {
             if self.filmstrip_visible {
                 self.filmstrip_visible = false;
             }
-            self.note_borderless_activity(cx);
             return;
         }
         let origin = self.viewer_origin(window);
@@ -2922,7 +2838,17 @@ impl LumenApp {
                 ) {
                     (preview.clone(), 0)
                 } else {
-                    tiled = true;
+                    let scale = resolved.scale.max(f32::EPSILON);
+                    let visible_source_width = (viewer.width * pixel_scale / scale)
+                        .min(displayed.width as f32)
+                        .max(1.0);
+                    let visible_source_height = (viewer.height * pixel_scale / scale)
+                        .min(displayed.height as f32)
+                        .max(1.0);
+                    let tiles_x = (visible_source_width / TILE_SIZE as f32).ceil() as u32;
+                    let tiles_y = (visible_source_height / TILE_SIZE as f32).ceil() as u32;
+                    tiled = !self.borderless
+                        && tiles_x.saturating_mul(tiles_y) <= MAX_TILED_VISIBLE;
                     (full_image.clone(), 0)
                 }
             } else {
@@ -3612,7 +3538,7 @@ impl Render for LumenApp {
             }
             root = root.child(viewer_area);
             if self.borderless {
-                if self.borderless_controls_visible {
+                if window.is_window_hovered() {
                     let name = self
                         .target
                         .as_ref()
@@ -3633,16 +3559,23 @@ impl Render for LumenApp {
                         );
                         format!("{}%", (scale * 100.0).round() as i32)
                     });
-                    let mut label = div().flex().flex_col().items_center().gap(px(2.)).flex_1().min_w(px(0.)).child(
-                        div()
-                            .w_full()
-                            .max_w(px(420.))
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette().text))
-                            .child(name),
-                    );
+                    let mut label = div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(420.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette().text))
+                                .child(name),
+                        );
                     if let Some(zoom_text) = zoom_text {
                         label = label.child(
                             div()
@@ -3651,41 +3584,74 @@ impl Render for LumenApp {
                                 .child(zoom_text),
                         );
                     }
+                    let control_bg = rgb(0x000000).opacity(0.45);
+                    let control_hover = rgb(0x000000).opacity(0.7);
                     root = root.child(
                         div()
                             .absolute()
                             .top(px(10.))
                             .left_0()
                             .right_0()
-                            .px(px(44.))
+                            .px(px(92.))
                             .flex()
                             .justify_center()
                             .child(label),
                     );
                     root = root.child(
                         div()
-                            .id("borderless-exit")
                             .absolute()
                             .top(px(10.))
                             .right(px(10.))
-                            .size(px(30.))
-                            .rounded(px(4.))
-                            .bg(rgb(0x000000).opacity(0.45))
-                            .hover(|style| style.bg(rgb(0x000000).opacity(0.7)))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .occlude()
-                            .on_hover(cx.listener(Self::on_borderless_hover))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.set_borderless(false, window, cx);
-                            }))
+                            .gap(px(6.))
                             .child(
-                                svg()
-                                    .path(ICON_CLOSE)
-                                    .size(px(14.))
-                                    .text_color(rgb(palette().text)),
+                                div()
+                                    .id("borderless-pin")
+                                    .size(px(30.))
+                                    .rounded(px(4.))
+                                    .bg(control_bg)
+                                    .hover(|style| style.bg(control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.toggle_borderless_pin(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_PIN)
+                                            .size(px(14.))
+                                            .text_color(rgb(if self.borderless_pinned {
+                                                palette().accent
+                                            } else {
+                                                palette().text_secondary
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("borderless-exit")
+                                    .size(px(30.))
+                                    .rounded(px(4.))
+                                    .bg(control_bg)
+                                    .hover(|style| style.bg(control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.set_borderless(false, window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_CLOSE)
+                                            .size(px(14.))
+                                            .text_color(rgb(palette().text)),
+                                    ),
                             ),
                     );
                 }
@@ -3734,6 +3700,38 @@ fn sticker_scale_limits(image: SizeF, pixel_scale: f32) -> (f32, f32) {
     let min_scale = ((BORDERLESS_MIN_WINDOW_SIDE * pixel_scale) / longest)
         .clamp(view::MIN_SCALE, max_scale);
     (min_scale, max_scale)
+}
+
+fn set_sticker_topmost(window: &Window, pinned: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        let insert_after = if pinned {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, pinned);
+    }
 }
 
 fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
