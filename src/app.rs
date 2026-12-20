@@ -2315,6 +2315,27 @@ impl LumenApp {
         }
     }
 
+    fn on_context_backdrop_right(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open || self.borderless || self.current_path().is_none() {
+            self.close_context_menu(cx);
+            return;
+        }
+        let viewport = viewport_size(window);
+        let y = f32::from(event.position.y);
+        let in_viewer = y >= TITLEBAR_HEIGHT && y <= viewport.height - BOTTOM_BAR_HEIGHT;
+        if in_viewer {
+            self.context_menu = Some(event.position);
+            cx.notify();
+        } else {
+            self.close_context_menu(cx);
+        }
+    }
+
     fn on_copy_image(&mut self, _: &CopyImage, _window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open || self.rename_dialog.is_some() {
             return;
@@ -3911,7 +3932,7 @@ impl LumenApp {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_context_menu(cx)),
+                cx.listener(Self::on_context_backdrop_right),
             );
         let menu = div()
             .id("lumen-context-menu")
