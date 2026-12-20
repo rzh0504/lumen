@@ -2545,6 +2545,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "windows 0.62.2",
  "winreg",
  "zune-jpeg",

@@ -89,6 +89,46 @@ pub fn wallpaper_bmp(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Case-insensitive path comparison used to allow case-only renames on Windows.
+pub fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
+    let normalize = |path: &Path| {
+        (
+            path.parent().map(|parent| parent.to_string_lossy().to_lowercase()),
+            path.file_name().map(|name| name.to_string_lossy().to_lowercase()),
+        )
+    };
+    normalize(a) == normalize(b)
+}
+
+const RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Validates a file stem (name without extension) for Windows rename rules.
+pub fn rename_stem_error(stem: &str) -> Option<&'static str> {
+    if stem.is_empty() {
+        return Some("文件名不能为空");
+    }
+    if stem
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("文件名包含无效字符");
+    }
+    if stem.ends_with('.') || stem.ends_with(' ') {
+        return Some("文件名不能以句点或空格结尾");
+    }
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    if RESERVED_STEMS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(base))
+    {
+        return Some("文件名是系统保留名称");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +199,34 @@ mod tests {
             .to_rgb8();
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
         assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 128]);
+    }
+
+    #[test]
+    fn rename_stem_validation_follows_windows_rules() {
+        assert_eq!(rename_stem_error("假期 照片"), None);
+        assert_eq!(rename_stem_error("my.photo.v2"), None);
+        assert_eq!(rename_stem_error("con"), Some("文件名是系统保留名称"));
+        assert_eq!(rename_stem_error("NUL.txt"), Some("文件名是系统保留名称"));
+        assert_eq!(rename_stem_error(""), Some("文件名不能为空"));
+        assert!(rename_stem_error("a/b").is_some());
+        assert!(rename_stem_error("a:b").is_some());
+        assert!(rename_stem_error("name.").is_some());
+        assert!(rename_stem_error("name ").is_some());
+    }
+
+    #[test]
+    fn same_path_ignore_case_handles_case_only_renames() {
+        assert!(same_path_ignore_case(
+            Path::new("C:/Pics/Photo.JPG"),
+            Path::new("C:/Pics/photo.jpg")
+        ));
+        assert!(!same_path_ignore_case(
+            Path::new("C:/Pics/photo.jpg"),
+            Path::new("C:/Pics/other.jpg")
+        ));
+        assert!(!same_path_ignore_case(
+            Path::new("C:/Pics/photo.jpg"),
+            Path::new("C:/Other/photo.jpg")
+        ));
     }
 }

@@ -62,6 +62,20 @@ fn main() {
                 KeyBinding::new("ctrl-c", app::CopyImage, None),
                 KeyBinding::new("ctrl-shift-s", app::SaveImageAs, None),
                 KeyBinding::new("delete", app::DeleteImage, None),
+                KeyBinding::new("f2", app::RenameImage, None),
+                KeyBinding::new("enter", app::ConfirmRename, None),
+                KeyBinding::new("backspace", app::InputBackspace, Some("TextInput")),
+                KeyBinding::new("delete", app::InputDelete, Some("TextInput")),
+                KeyBinding::new("left", app::InputLeft, Some("TextInput")),
+                KeyBinding::new("right", app::InputRight, Some("TextInput")),
+                KeyBinding::new("shift-left", app::InputSelectLeft, Some("TextInput")),
+                KeyBinding::new("shift-right", app::InputSelectRight, Some("TextInput")),
+                KeyBinding::new("ctrl-a", app::InputSelectAll, Some("TextInput")),
+                KeyBinding::new("ctrl-v", app::InputPaste, Some("TextInput")),
+                KeyBinding::new("ctrl-c", app::InputCopy, Some("TextInput")),
+                KeyBinding::new("ctrl-x", app::InputCut, Some("TextInput")),
+                KeyBinding::new("home", app::InputHome, Some("TextInput")),
+                KeyBinding::new("end", app::InputEnd, Some("TextInput")),
             ]);
             let bounds = match stored_bounds {
                 Some(bounds) => Bounds {
