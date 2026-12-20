@@ -305,11 +305,12 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
-    let (default_zoom, allow_upscale, borderless_mode, preload, autoplay) = {
+    let (default_zoom, allow_upscale, zoom_osd, borderless_mode, preload, autoplay) = {
         let settings = &app.settings;
         (
             settings.default_zoom,
             settings.fit_allow_upscale,
+            settings.zoom_osd,
             settings.borderless_mode,
             settings.preload_neighbors,
             settings.autoplay_animation,
@@ -362,6 +363,17 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                     allow_upscale,
                     click(cx, |this, cx| {
                         this.mutate_settings(cx, |s| s.fit_allow_upscale = !s.fit_allow_upscale);
+                    }),
+                ),
+            ),
+            row(
+                "显示缩放提示",
+                "缩放操作后短暂显示当前百分比；无边框模式始终在顶部信息中显示",
+                toggle(
+                    "set-zoom-osd",
+                    zoom_osd,
+                    click(cx, |this, cx| {
+                        this.mutate_settings(cx, |s| s.zoom_osd = !s.zoom_osd);
                     }),
                 ),
             ),
@@ -602,7 +614,7 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn about_section() -> Div {
-    let shortcuts: [(&str, &str); 16] = [
+    let shortcuts: [(&str, &str); 17] = [
         ("打开文件", "Ctrl+O"),
         ("打开文件夹", "Ctrl+Shift+O"),
         ("打开设置", "Ctrl+,"),
@@ -615,6 +627,7 @@ fn about_section() -> Div {
         ("缩放（以光标为中心）", "滚轮"),
         ("平移 / 移动贴图", "按住左键拖动"),
         ("切换适应 / 100%", "双击"),
+        ("输入精确缩放", "点击缩放比例"),
         ("图片右键菜单", "鼠标右键"),
         ("复制图片", "Ctrl+C"),
         ("另存为 / 格式转换", "Ctrl+Shift+S"),

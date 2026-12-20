@@ -40,6 +40,7 @@ pub struct Settings {
     pub remember_window: bool,
     pub default_zoom: DefaultZoom,
     pub fit_allow_upscale: bool,
+    pub zoom_osd: bool,
     pub borderless_mode: bool,
     pub preload_neighbors: bool,
     pub autoplay_animation: bool,
@@ -56,6 +57,7 @@ impl Default for Settings {
             remember_window: true,
             default_zoom: DefaultZoom::Fit,
             fit_allow_upscale: false,
+            zoom_osd: true,
             borderless_mode: false,
             preload_neighbors: true,
             autoplay_animation: true,
@@ -240,6 +242,7 @@ mod tests {
         assert_eq!(loaded.cache_budget_mb, 2048);
         assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.preload_neighbors);
+        assert!(loaded.zoom_osd);
         fs::remove_file(&path).unwrap();
     }
 

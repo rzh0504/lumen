@@ -246,6 +246,8 @@ pub struct LumenApp {
     zoom_menu_open: bool,
     zoom_input: Option<Entity<text_input::TextInput>>,
     zoom_input_error: bool,
+    zoom_osd: Option<String>,
+    zoom_osd_generation: u64,
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
@@ -335,6 +337,8 @@ impl LumenApp {
             zoom_menu_open: false,
             zoom_input: None,
             zoom_input_error: false,
+            zoom_osd: None,
+            zoom_osd_generation: 0,
             context_menu: None,
             rename_dialog: None,
             save_dialog: None,
@@ -639,6 +643,7 @@ impl LumenApp {
         self.borderless_pending = false;
         self.menu_open = false;
         self.dismiss_zoom_menu(cx);
+        self.zoom_osd = None;
         self.context_menu = None;
         self.filmstrip_visible = false;
         self.drag = None;
@@ -1044,6 +1049,7 @@ impl LumenApp {
         self.settings_open = true;
         self.menu_open = false;
         self.close_zoom_menu(window, cx);
+        self.zoom_osd = None;
         self.context_menu = None;
         self.font_list_open = false;
         self.drag = None;
@@ -1323,6 +1329,7 @@ impl LumenApp {
         self.index = index;
         self.target = Some(path.clone());
         self.notice = None;
+        self.zoom_osd = None;
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         self.preview = None;
@@ -2627,6 +2634,7 @@ impl LumenApp {
             px(origin.y + viewport.height / 2.0),
         );
         if self.zoom_at_point(factor, center, window) {
+            self.show_zoom_osd(window, cx);
             cx.notify();
         }
     }
@@ -2659,6 +2667,7 @@ impl LumenApp {
         );
         self.zoom = next.zoom;
         self.pan = next.pan;
+        self.show_zoom_osd(window, cx);
         cx.notify();
     }
 
@@ -2752,20 +2761,56 @@ impl LumenApp {
         }
     }
 
-    fn fit_view(&mut self, cx: &mut Context<Self>) {
+    fn show_zoom_osd(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.borderless
+            || !self.settings.zoom_osd
+            || self.settings_open
+            || self.displayed.is_none()
+        {
+            return;
+        }
+        let percent = format!("{}%", self.current_zoom_percent(window));
+        self.show_zoom_osd_text(percent, cx);
+    }
+
+    fn show_zoom_osd_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.borderless || !self.settings.zoom_osd || self.settings_open {
+            return;
+        }
+        self.zoom_osd_generation += 1;
+        let generation = self.zoom_osd_generation;
+        self.zoom_osd = Some(text);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(950))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.zoom_osd_generation == generation && this.zoom_osd.is_some() {
+                    this.zoom_osd = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn fit_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.displayed.is_some() {
             self.zoom = ZoomMode::Fit;
             self.pan = PointF::default();
             self.drag = None;
+            self.show_zoom_osd(window, cx);
             cx.notify();
         }
     }
 
-    fn actual_view(&mut self, cx: &mut Context<Self>) {
+    fn actual_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.displayed.is_some() {
             self.zoom = ZoomMode::Fixed(1.0);
             self.pan = PointF::default();
             self.drag = None;
+            self.show_zoom_osd(window, cx);
             cx.notify();
         }
     }
@@ -2791,7 +2836,7 @@ impl LumenApp {
                 cx.notify();
             }
         } else {
-            self.fit_view(cx);
+            self.fit_view(window, cx);
         }
     }
 
@@ -2804,7 +2849,7 @@ impl LumenApp {
                 cx.notify();
             }
         } else {
-            self.actual_view(cx);
+            self.actual_view(window, cx);
         }
     }
 
@@ -2849,6 +2894,7 @@ impl LumenApp {
             };
             self.pan = PointF::default();
             self.drag = None;
+            self.show_zoom_osd(window, cx);
             cx.notify();
             return;
         }
@@ -2951,6 +2997,7 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
+            self.show_zoom_osd(window, cx);
             cx.notify();
         }
     }
@@ -2963,6 +3010,7 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
+            self.show_zoom_osd(window, cx);
             cx.notify();
         }
     }
@@ -3733,7 +3781,7 @@ impl LumenApp {
                 palette().text_secondary
             }))
             .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.fit_view(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.fit_view(window, cx)))
             .child("适应");
         let fullscreen_button = icon_button(
             "bb-fullscreen",
@@ -4026,7 +4074,7 @@ impl LumenApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.close_zoom_menu(window, cx);
                         match target {
-                            None => this.fit_view(cx),
+                            None => this.fit_view(window, cx),
                             Some(scale) => this.set_zoom_scale(scale, window, cx),
                         }
                     }))
@@ -4386,6 +4434,16 @@ impl Render for LumenApp {
                 }
                 if self.context_menu.is_some() {
                     root = root.child(self.render_context_menu(window, cx));
+                }
+                if let Some(text) = &self.zoom_osd {
+                    let bottom = BOTTOM_BAR_HEIGHT
+                        + 14.0
+                        + if self.filmstrip_visible && self.entries.len() > 1 {
+                            FILMSTRIP_HEIGHT
+                        } else {
+                            0.0
+                        };
+                    root = root.child(render_zoom_osd(text, bottom));
                 }
             }
         }
@@ -4829,6 +4887,32 @@ fn menu_item(
                 .text_color(rgb(palette().text_muted))
                 .child(shortcut),
         )
+}
+
+fn render_zoom_osd(text: &str, bottom: f32) -> AnyElement {
+    div()
+        .absolute()
+        .bottom(px(bottom))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(px(14.))
+                .h(px(32.))
+                .rounded(px(4.))
+                .bg(rgb(0x101010).opacity(0.82))
+                .border_1()
+                .border_color(rgb(0xFFFFFF).opacity(0.1))
+                .flex()
+                .items_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette().text))
+                .child(text.to_owned()),
+        )
+        .into_any_element()
 }
 
 fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
