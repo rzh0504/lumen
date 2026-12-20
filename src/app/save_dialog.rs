@@ -113,6 +113,7 @@ impl LumenApp {
             frame_count: displayed.image.frame_count(),
             downsampled_from: displayed.downsampled_from,
         };
+        self.menu_open = false;
         self.zoom_menu_open = false;
         self.zoom_input = None;
         self.zoom_input_error = false;

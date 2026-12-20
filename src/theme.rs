@@ -22,8 +22,6 @@ pub struct Palette {
     pub toast_success_border: u32,
     pub toast_error_bg: u32,
     pub toast_error_border: u32,
-    pub title_action_bg: u32,
-    pub title_action_hover: u32,
     pub slider_track: u32,
     pub slider_knob: u32,
 }
@@ -50,8 +48,6 @@ const DARK: Palette = Palette {
     toast_success_border: 0x44583F,
     toast_error_bg: 0x3D2528,
     toast_error_border: 0x6B343B,
-    title_action_bg: 0x2C2C2C,
-    title_action_hover: 0x383838,
     slider_track: 0x4A4A4A,
     slider_knob: 0xD4D4D4,
 };
