@@ -80,7 +80,7 @@ const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const ZOOM_MENU_RIGHT: f32 = 204.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
-const CONTEXT_MENU_HEIGHT: f32 = 98.0;
+const CONTEXT_MENU_HEIGHT: f32 = 167.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -2375,6 +2375,51 @@ impl LumenApp {
         .detach();
     }
 
+    fn reveal_current_in_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        cx.reveal_path(&path);
+    }
+
+    fn set_current_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let Some(displayed) = self.displayed.as_ref() else {
+            return;
+        };
+        let frame_count = displayed.image.frame_count().max(1);
+        let frame = if frame_count > 1 {
+            self.anim_frame % frame_count
+        } else {
+            0
+        };
+        let image = displayed.image.clone();
+        let size = image.size(frame);
+        let width = size.width.0.max(0) as u32;
+        let height = size.height.0.max(0) as u32;
+        let task = cx.background_executor().spawn(async move {
+            let bytes = image.as_bytes(frame).context("读取像素失败")?;
+            let bmp = fileops::wallpaper_bmp(width, height, bytes)?;
+            let dir = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("lumen");
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("创建目录失败：{}", dir.display()))?;
+            let target = dir.join("wallpaper.bmp");
+            std::fs::write(&target, bmp)
+                .with_context(|| format!("写入壁纸失败：{}", target.display()))?;
+            crate::platform::set_wallpaper(&target)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.set_info_notice("已设为桌面壁纸".into(), cx),
+                Err(err) => this.set_error_notice(format!("设置壁纸失败：{err:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
     // ----- viewport / zoom / pan -----
 
     fn fit_allow_upscale(&self) -> bool {
@@ -3787,6 +3832,27 @@ impl LumenApp {
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.close_context_menu(cx);
                     this.save_current_as(cx);
+                }),
+            ))
+            .child(horizontal_divider())
+            .child(menu_item(
+                "ctx-reveal",
+                ICON_FOLDER,
+                "在资源管理器中显示",
+                "",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.reveal_current_in_explorer(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-wallpaper",
+                ICON_IMAGE,
+                "设为桌面壁纸",
+                "",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.set_current_wallpaper(cx);
                 }),
             ));
         div()

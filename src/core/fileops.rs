@@ -69,6 +69,26 @@ pub fn save_destination(source: &Path, dest: &Path) -> PathBuf {
     }
 }
 
+/// Flattens BGRA over black and encodes a BMP for SPI_SETDESKWALLPAPER.
+pub fn wallpaper_bmp(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    let expected = check_bgra(width, height, bgra)?;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for pixel in bgra[..expected].as_chunks::<4>().0 {
+        let alpha = pixel[3] as u16;
+        rgb.extend_from_slice(&[
+            (pixel[2] as u16 * alpha / 255) as u8,
+            (pixel[1] as u16 * alpha / 255) as u8,
+            (pixel[0] as u16 * alpha / 255) as u8,
+        ]);
+    }
+    let image = image::RgbImage::from_raw(width, height, rgb).context("像素缓冲区尺寸不符")?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Bmp)
+        .context("BMP 编码失败")?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +146,18 @@ mod tests {
             save_destination(src, Path::new("C:/out/copy.png")),
             PathBuf::from("C:/out/copy.JPG")
         );
+    }
+
+    #[test]
+    fn wallpaper_bmp_flattens_transparency_over_black() {
+        // 2x1 BGRA: opaque red, half-transparent blue.
+        let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
+        let bmp = wallpaper_bmp(2, 1, &pixels).unwrap();
+        assert_eq!(&bmp[0..2], b"BM");
+        let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 128]);
     }
 }

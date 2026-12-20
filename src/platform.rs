@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 
 #[cfg(windows)]
@@ -66,5 +68,30 @@ pub fn copy_image_to_clipboard(dib: &[u8], png: &[u8]) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn copy_image_to_clipboard(_dib: &[u8], _png: &[u8]) -> Result<()> {
+    anyhow::bail!("仅支持 Windows")
+}
+
+#[cfg(windows)]
+pub fn set_wallpaper(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SystemParametersInfoW,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_ptr() as *mut core::ffi::c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|err| anyhow::anyhow!("系统拒绝设置壁纸：{err}"))
+}
+
+#[cfg(not(windows))]
+pub fn set_wallpaper(_path: &Path) -> Result<()> {
     anyhow::bail!("仅支持 Windows")
 }
