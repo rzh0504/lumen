@@ -1,0 +1,130 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+const BITMAPINFOHEADER_SIZE: usize = 40;
+
+fn check_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<usize> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        bail!("像素缓冲区尺寸不符");
+    }
+    Ok(expected)
+}
+
+fn bgra_to_rgba(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    check_bgra(width, height, bgra)?;
+    let mut rgba = bgra.to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(rgba)
+}
+
+/// Builds a CF_DIB payload (BITMAPINFOHEADER + bottom-up 32-bit BGRA pixels).
+pub fn clipboard_dib(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    let expected = check_bgra(width, height, bgra)?;
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        bail!("图片尺寸超出剪贴板位图限制");
+    }
+    let mut out = Vec::with_capacity(BITMAPINFOHEADER_SIZE + expected);
+    out.extend_from_slice(&(BITMAPINFOHEADER_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(expected as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    let row = width as usize * 4;
+    for y in (0..height as usize).rev() {
+        out.extend_from_slice(&bgra[y * row..(y + 1) * row]);
+    }
+    Ok(out)
+}
+
+/// Encodes bottom-up-agnostic BGRA pixels as PNG with straight alpha.
+pub fn clipboard_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    let rgba = bgra_to_rgba(width, height, bgra)?;
+    let image = image::RgbaImage::from_raw(width, height, rgba).context("像素缓冲区尺寸不符")?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .context("PNG 编码失败")?;
+    Ok(out)
+}
+
+/// Save As keeps the source format: fixes up missing or mismatched extensions.
+pub fn save_destination(source: &Path, dest: &Path) -> PathBuf {
+    match source.extension() {
+        Some(ext) if !ext.is_empty() => {
+            let same = dest.extension().is_some_and(|current| current.eq_ignore_ascii_case(ext));
+            if same {
+                dest.to_path_buf()
+            } else {
+                dest.with_extension(ext)
+            }
+        }
+        _ => dest.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_dib_writes_header_and_bottom_up_rows() {
+        // 2x2 BGRA: top row red/green, bottom row blue/white.
+        let top = [0u8, 0, 255, 255, 0, 255, 0, 255];
+        let bottom = [255u8, 0, 0, 255, 255, 255, 255, 255];
+        let mut pixels = Vec::new();
+        pixels.extend_from_slice(&top);
+        pixels.extend_from_slice(&bottom);
+        let dib = clipboard_dib(2, 2, &pixels).unwrap();
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+        assert_eq!(&dib[40..48], &bottom);
+        assert_eq!(&dib[48..56], &top);
+    }
+
+    #[test]
+    fn clipboard_dib_rejects_mismatched_buffer() {
+        assert!(clipboard_dib(2, 2, &[0u8; 12]).is_err());
+        assert!(clipboard_dib(0, 2, &[]).is_err());
+    }
+
+    #[test]
+    fn clipboard_png_encodes_straight_alpha() {
+        // 2x1 BGRA: opaque red, half-transparent blue.
+        let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
+        let png = clipboard_png(2, 1, &pixels).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn save_destination_keeps_source_extension() {
+        let src = Path::new("C:/pics/a.JPG");
+        assert_eq!(
+            save_destination(src, Path::new("C:/out/copy.jpg")),
+            PathBuf::from("C:/out/copy.jpg")
+        );
+        assert_eq!(
+            save_destination(src, Path::new("C:/out/copy")),
+            PathBuf::from("C:/out/copy.JPG")
+        );
+        assert_eq!(
+            save_destination(src, Path::new("C:/out/copy.png")),
+            PathBuf::from("C:/out/copy.JPG")
+        );
+    }
+}

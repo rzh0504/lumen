@@ -10,18 +10,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, Edges,
-    ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Priority, Render, RenderImage,
-    ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowHandle, actions, canvas, div, point, prelude::*, px,
-    quad, rgb, size, svg, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
+    Div, Edges, ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Priority, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, actions, canvas,
+    div, point, prelude::*, px, quad, rgb, size, svg, transparent_black,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::settings::{DefaultZoom, Settings, StoredWindowBounds};
 use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
-use lumen::core::{formats, resample, scan};
+use lumen::core::{fileops, formats, resample, scan};
 
 use crate::assets::*;
 use crate::single_instance::InstanceServer;
@@ -43,7 +43,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomFit,
-        ZoomActual
+        ZoomActual,
+        CopyImage,
+        SaveImageAs
     ]
 );
 
@@ -77,6 +79,8 @@ const SLIDER_HEIGHT: f32 = 24.0;
 const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const ZOOM_MENU_RIGHT: f32 = 204.0;
+const CONTEXT_MENU_WIDTH: f32 = 236.0;
+const CONTEXT_MENU_HEIGHT: f32 = 98.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -222,6 +226,7 @@ pub struct LumenApp {
     filmstrip_visible: bool,
     borderless: bool,
     zoom_menu_open: bool,
+    context_menu: Option<Point<Pixels>>,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
     index: usize,
@@ -306,6 +311,7 @@ impl LumenApp {
             filmstrip_visible: false,
             borderless: false,
             zoom_menu_open: false,
+            context_menu: None,
             entries: Vec::new(),
             dir: None,
             index: 0,
@@ -563,7 +569,9 @@ impl LumenApp {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu_open || self.zoom_menu_open {
+        if self.context_menu.is_some() {
+            self.close_context_menu(cx);
+        } else if self.menu_open || self.zoom_menu_open {
             self.menu_open = false;
             self.zoom_menu_open = false;
             cx.notify();
@@ -589,6 +597,7 @@ impl LumenApp {
         self.borderless_pending = false;
         self.menu_open = false;
         self.zoom_menu_open = false;
+        self.context_menu = None;
         self.filmstrip_visible = false;
         self.drag = None;
         self.sticker_drag = None;
@@ -993,6 +1002,7 @@ impl LumenApp {
         self.settings_open = true;
         self.menu_open = false;
         self.zoom_menu_open = false;
+        self.context_menu = None;
         self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
@@ -1269,6 +1279,7 @@ impl LumenApp {
         self.target = Some(path.clone());
         self.notice = None;
         self.zoom_menu_open = false;
+        self.context_menu = None;
         self.preview = None;
         self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
@@ -2241,6 +2252,129 @@ impl LumenApp {
         }
     }
 
+    // ----- context menu / file actions -----
+
+    fn current_path(&self) -> Option<&Path> {
+        self.target
+            .as_deref()
+            .or_else(|| self.displayed.as_ref().map(|displayed| displayed.path.as_path()))
+    }
+
+    fn on_viewer_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open || self.borderless || self.current_path().is_none() {
+            return;
+        }
+        self.menu_open = false;
+        self.zoom_menu_open = false;
+        self.context_menu = Some(event.position);
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_copy_image(&mut self, _: &CopyImage, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        self.copy_current_image(cx);
+    }
+
+    fn on_save_image_as(&mut self, _: &SaveImageAs, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        self.save_current_as(cx);
+    }
+
+    fn copy_current_image(&mut self, cx: &mut Context<Self>) {
+        let Some(displayed) = self.displayed.as_ref() else {
+            return;
+        };
+        let frame_count = displayed.image.frame_count().max(1);
+        let frame = if frame_count > 1 {
+            self.anim_frame % frame_count
+        } else {
+            0
+        };
+        let image = displayed.image.clone();
+        let size = image.size(frame);
+        let width = size.width.0.max(0) as u32;
+        let height = size.height.0.max(0) as u32;
+        let task = cx.background_executor().spawn(async move {
+            let bytes = image.as_bytes(frame).context("读取像素失败")?;
+            let dib = fileops::clipboard_dib(width, height, bytes)?;
+            let png = fileops::clipboard_png(width, height, bytes)?;
+            crate::platform::copy_image_to_clipboard(&dib, &png)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.set_info_notice("已复制图片".into(), cx),
+                Err(err) => this.set_error_notice(format!("复制图片失败：{err:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn copy_current_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.set_info_notice("已复制文件路径".into(), cx);
+    }
+
+    fn save_current_as(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = display_name(&path);
+        let receiver = cx.prompt_for_new_path(&dir, Some(name.as_str()));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(dest))) => {
+                let dest = fileops::save_destination(&path, &dest);
+                if dest == path {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_error_notice("另存为路径与当前文件相同".into(), cx);
+                    });
+                    return;
+                }
+                let source = path.clone();
+                let target = dest.clone();
+                let copy = cx.background_executor().spawn(async move {
+                    std::fs::copy(&source, &target)
+                        .map(|_| ())
+                        .map_err(|err| anyhow!("写入 {} 失败：{err}", target.display()))
+                });
+                let result = copy.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => this.set_info_notice(format!("已另存为 {}", display_name(&dest)), cx),
+                    Err(err) => this.set_error_notice(format!("另存为失败：{err:#}"), cx),
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error_notice(format!("另存为对话框失败：{err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     // ----- viewport / zoom / pan -----
 
     fn fit_allow_upscale(&self) -> bool {
@@ -2431,9 +2565,10 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_open || self.zoom_menu_open {
+        if self.menu_open || self.zoom_menu_open || self.context_menu.is_some() {
             self.menu_open = false;
             self.zoom_menu_open = false;
+            self.context_menu = None;
             cx.notify();
             return;
         }
@@ -2754,6 +2889,7 @@ impl LumenApp {
                             cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.menu_open = !this.menu_open;
                                 this.zoom_menu_open = false;
+                                this.context_menu = None;
                                 cx.notify();
                             }),
                         )),
@@ -2862,6 +2998,7 @@ impl LumenApp {
                 .id("lumen-viewer")
                 .size_full()
                 .overflow_hidden()
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_viewer_right_click))
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -3116,6 +3253,7 @@ impl LumenApp {
                 .overflow_hidden()
                 .cursor(cursor)
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_viewer_right_click))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_scroll(cx.listener(Self::on_scroll))
@@ -3312,6 +3450,7 @@ impl LumenApp {
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.zoom_menu_open = !this.zoom_menu_open;
                 this.menu_open = false;
+                this.context_menu = None;
                 cx.notify();
             }))
             .child(percent)
@@ -3580,6 +3719,85 @@ impl LumenApp {
         }
         menu
     }
+
+    fn render_context_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(position) = self.context_menu else {
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let max_x = (f32::from(viewport.width) - CONTEXT_MENU_WIDTH - 4.0).max(4.0);
+        let max_y = (f32::from(viewport.height) - CONTEXT_MENU_HEIGHT - 4.0).max(4.0);
+        let x = f32::from(position.x).clamp(4.0, max_x);
+        let y = f32::from(position.y).clamp(4.0, max_y);
+        let backdrop = div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_context_menu(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_context_menu(cx)),
+            );
+        let menu = div()
+            .id("lumen-context-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(CONTEXT_MENU_WIDTH))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(palette().surface_elevated))
+            .border_1()
+            .border_color(rgb(palette().border_strong))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .child(menu_item(
+                "ctx-copy-image",
+                ICON_COPY,
+                "复制图片",
+                "Ctrl+C",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.copy_current_image(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-copy-path",
+                ICON_LINK,
+                "复制路径",
+                "",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.copy_current_path(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-save-as",
+                ICON_FILE,
+                "另存为…",
+                "Ctrl+Shift+S",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.save_current_as(cx);
+                }),
+            ));
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .child(backdrop)
+            .child(menu)
+            .into_any_element()
+    }
 }
 
 impl Render for LumenApp {
@@ -3613,6 +3831,8 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_fit))
             .on_action(cx.listener(Self::on_zoom_actual))
+            .on_action(cx.listener(Self::on_copy_image))
+            .on_action(cx.listener(Self::on_save_image_as))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()
@@ -3802,6 +4022,9 @@ impl Render for LumenApp {
                 }
                 if self.zoom_menu_open && self.displayed.is_some() {
                     root = root.child(self.render_zoom_menu(cx));
+                }
+                if self.context_menu.is_some() {
+                    root = root.child(self.render_context_menu(window, cx));
                 }
             }
         }

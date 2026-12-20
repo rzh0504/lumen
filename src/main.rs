@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod associations;
+mod platform;
 mod single_instance;
 mod theme;
 
@@ -58,6 +59,8 @@ fn main() {
                 KeyBinding::new("1", app::ZoomActual, None),
                 KeyBinding::new("=", app::ZoomIn, None),
                 KeyBinding::new("-", app::ZoomOut, None),
+                KeyBinding::new("ctrl-c", app::CopyImage, None),
+                KeyBinding::new("ctrl-shift-s", app::SaveImageAs, None),
             ]);
             let bounds = match stored_bounds {
                 Some(bounds) => Bounds {
