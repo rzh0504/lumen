@@ -926,6 +926,7 @@ pub(super) fn render(
             }),
         )
         .child(
+            div().absolute().left_0().top_0().size_full().child(
             canvas(
                 move |bounds, _, _| {
                     *bounds_slot.borrow_mut() = Some(bounds);
@@ -1020,12 +1021,15 @@ pub(super) fn render(
                 },
             )
             .size_full(),
+            ),
         );
 
     let mut body = div()
         .flex()
         .flex_col()
         .gap(px(8.))
+        .flex_1()
+        .min_h(px(0.))
         .child(
             div()
                 .flex()
@@ -1111,6 +1115,8 @@ pub(super) fn render(
                         .id("edit-dialog")
                         .w(px(card_width))
                         .h(px(card_height))
+                        .flex()
+                        .flex_col()
                         .occlude()
                         .rounded(px(6.))
                         .bg(rgb(palette().surface_elevated))
