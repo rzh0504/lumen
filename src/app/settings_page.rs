@@ -2,7 +2,7 @@ use gpui::{
     App, ClickEvent, Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
     rgb, svg,
 };
-use lumen::core::settings::{CanvasColor, DefaultZoom};
+use lumen::core::settings::{CanvasColor, DefaultZoom, InteractionQuality};
 use lumen::core::formats;
 
 use super::{LumenApp, SettingsSection, format_bytes};
@@ -305,17 +305,49 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 }
 
 fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
-    let (default_zoom, allow_upscale, zoom_osd, borderless_mode, preload, autoplay) = {
+    let (
+        default_zoom,
+        allow_upscale,
+        zoom_osd,
+        interaction_quality,
+        borderless_mode,
+        preload,
+        autoplay,
+    ) = {
         let settings = &app.settings;
         (
             settings.default_zoom,
             settings.fit_allow_upscale,
             settings.zoom_osd,
+            settings.interaction_quality,
             settings.borderless_mode,
             settings.preload_neighbors,
             settings.autoplay_animation,
         )
     };
+    let quality_options = vec![
+        (
+            "自动",
+            interaction_quality == InteractionQuality::Auto,
+            click(cx, |this, cx| {
+                this.mutate_settings(cx, |s| s.interaction_quality = InteractionQuality::Auto);
+            }),
+        ),
+        (
+            "高画质",
+            interaction_quality == InteractionQuality::High,
+            click(cx, |this, cx| {
+                this.mutate_settings(cx, |s| s.interaction_quality = InteractionQuality::High);
+            }),
+        ),
+        (
+            "流畅",
+            interaction_quality == InteractionQuality::Smooth,
+            click(cx, |this, cx| {
+                this.mutate_settings(cx, |s| s.interaction_quality = InteractionQuality::Smooth);
+            }),
+        ),
+    ];
     let zoom_options = vec![
         (
             "适应窗口",
@@ -376,6 +408,11 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                         this.mutate_settings(cx, |s| s.zoom_osd = !s.zoom_osd);
                     }),
                 ),
+            ),
+            row(
+                "拖动与缩放画质",
+                "超大图放大后：自动在拖动/缩放时使用预览层、停下后恢复高清瓦片；高画质始终高清；流畅始终使用预览层",
+                segmented("set-interaction-quality", quality_options),
             ),
         ]))
         .child(section_label("加载"))

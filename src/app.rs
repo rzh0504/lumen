@@ -21,7 +21,7 @@ use gpui::{
     div, point, prelude::*, px, quad, rgb, size, svg, transparent_black,
 };
 use lumen::core::decode::{self, DecodedFile, RasterImage};
-use lumen::core::settings::{DefaultZoom, Settings, StoredWindowBounds};
+use lumen::core::settings::{DefaultZoom, InteractionQuality, Settings, StoredWindowBounds};
 use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
 use lumen::core::{fileops, formats, resample, scan};
@@ -261,6 +261,9 @@ pub struct LumenApp {
     zoom_osd_generation: u64,
     zoom_animation: Option<ZoomAnimation>,
     zoom_animation_generation: u64,
+    interaction_until: Option<Instant>,
+    interaction_timer_running: bool,
+    interaction_generation: u64,
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
@@ -354,6 +357,9 @@ impl LumenApp {
             zoom_osd_generation: 0,
             zoom_animation: None,
             zoom_animation_generation: 0,
+            interaction_until: None,
+            interaction_timer_running: false,
+            interaction_generation: 0,
             context_menu: None,
             rename_dialog: None,
             save_dialog: None,
@@ -1173,6 +1179,11 @@ impl LumenApp {
         }
         if old.borderless_mode != self.settings.borderless_mode {
             self.borderless_auto_suppressed = false;
+        }
+        if old.interaction_quality != self.settings.interaction_quality {
+            self.interaction_until = None;
+            self.interaction_timer_running = false;
+            self.interaction_generation += 1;
         }
         cx.notify();
     }
@@ -2654,6 +2665,7 @@ impl LumenApp {
             px(origin.y + viewport.height / 2.0),
         );
         if self.zoom_at_point(factor, center, window) {
+            self.mark_interaction(cx);
             self.show_zoom_osd(window, cx);
             cx.notify();
         }
@@ -2688,6 +2700,7 @@ impl LumenApp {
         );
         self.zoom = next.zoom;
         self.pan = next.pan;
+        self.mark_interaction(cx);
         self.show_zoom_osd(window, cx);
         cx.notify();
     }
@@ -2925,6 +2938,7 @@ impl LumenApp {
             self.zoom_animation = None;
             self.zoom = target_zoom;
             self.pan = to_pan;
+            self.mark_interaction(cx);
             self.show_zoom_osd_text(
                 format!("{}%", (to_scale * 100.0).round().max(1.0) as i32),
                 cx,
@@ -2940,8 +2954,52 @@ impl LumenApp {
         };
         self.zoom = ZoomMode::Fixed(scale);
         self.pan = pan;
+        self.mark_interaction(cx);
         cx.notify();
         true
+    }
+
+    fn mark_interaction(&mut self, cx: &mut Context<Self>) {
+        if self.borderless || self.settings.interaction_quality == InteractionQuality::High {
+            return;
+        }
+        self.interaction_until = Some(Instant::now() + Duration::from_millis(140));
+        if self.interaction_timer_running {
+            return;
+        }
+        self.interaction_timer_running = true;
+        self.interaction_generation += 1;
+        let generation = self.interaction_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.interaction_generation != generation {
+                            this.interaction_timer_running = false;
+                            return false;
+                        }
+                        if let Some(until) = this.interaction_until
+                            && Instant::now() < until
+                        {
+                            return true;
+                        }
+                        this.interaction_until = None;
+                        this.interaction_timer_running = false;
+                        if this.settings.interaction_quality == InteractionQuality::Auto {
+                            cx.notify();
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn fit_view(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -3109,6 +3167,7 @@ impl LumenApp {
         let pan = view::clamp_pan(candidate, scale, viewport, image_size, pixel_scale);
         if pan != self.pan {
             self.pan = pan;
+            self.mark_interaction(cx);
             cx.notify();
         }
     }
@@ -3136,6 +3195,7 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
+            self.mark_interaction(cx);
             self.show_zoom_osd(window, cx);
             cx.notify();
         }
@@ -3149,6 +3209,7 @@ impl LumenApp {
             self.zoom_at_point(factor, event.position, window)
         };
         if changed {
+            self.mark_interaction(cx);
             self.show_zoom_osd(window, cx);
             cx.notify();
         }
@@ -3506,16 +3567,27 @@ impl LumenApp {
             let full_image = displayed.image.clone();
             let frame_count = full_image.frame_count();
             let mut tiled = false;
+            let interaction_quality = self.settings.interaction_quality;
+            let fast_interaction = !self.borderless
+                && (self.drag.is_some()
+                    || self
+                        .interaction_until
+                        .is_some_and(|until| Instant::now() < until));
             let (render_image, frame_index) = if frame_count > 1 {
                 (full_image.clone(), self.anim_frame % frame_count)
             } else if let Some(preview) = &displayed.preview {
                 let preview_size = preview.size(0);
-                if view::preview_sufficient(
+                let use_preview = view::preview_sufficient(
                     displayed.width as f32 * resolved.scale,
                     displayed.height as f32 * resolved.scale,
                     preview_size.width.0.max(0) as u32,
                     preview_size.height.0.max(0) as u32,
-                ) {
+                ) || match interaction_quality {
+                    InteractionQuality::High => false,
+                    InteractionQuality::Auto => fast_interaction,
+                    InteractionQuality::Smooth => !self.borderless,
+                };
+                if use_preview {
                     (preview.clone(), 0)
                 } else {
                     let scale = resolved.scale.max(f32::EPSILON);

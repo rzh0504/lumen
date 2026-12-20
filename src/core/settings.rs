@@ -24,6 +24,15 @@ pub enum DefaultZoom {
     Actual,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionQuality {
+    #[default]
+    Auto,
+    High,
+    Smooth,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredWindowBounds {
     pub x: f32,
@@ -41,6 +50,7 @@ pub struct Settings {
     pub default_zoom: DefaultZoom,
     pub fit_allow_upscale: bool,
     pub zoom_osd: bool,
+    pub interaction_quality: InteractionQuality,
     pub borderless_mode: bool,
     pub preload_neighbors: bool,
     pub autoplay_animation: bool,
@@ -58,6 +68,7 @@ impl Default for Settings {
             default_zoom: DefaultZoom::Fit,
             fit_allow_upscale: false,
             zoom_osd: true,
+            interaction_quality: InteractionQuality::Auto,
             borderless_mode: false,
             preload_neighbors: true,
             autoplay_animation: true,
@@ -243,6 +254,7 @@ mod tests {
         assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.preload_neighbors);
         assert!(loaded.zoom_osd);
+        assert_eq!(loaded.interaction_quality, InteractionQuality::Auto);
         fs::remove_file(&path).unwrap();
     }
 
