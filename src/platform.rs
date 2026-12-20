@@ -133,3 +133,170 @@ pub fn recycle_path(path: &Path) -> Result<()> {
 pub fn recycle_path(_path: &Path) -> Result<()> {
     anyhow::bail!("仅支持 Windows")
 }
+
+/// Rasterizes a single line of text into a straight-alpha RGBA patch using GDI.
+/// The glyph coverage becomes alpha and the RGB channels are `color`.
+#[cfg(windows)]
+pub fn render_text_patch(
+    text: &str,
+    font_px: u32,
+    color: [u8; 3],
+) -> Result<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
+        CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT,
+        DT_NOCLIP, DT_SINGLELINE, DT_TOP, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
+        FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, GdiFlush, HDC, HFONT, HGDIOBJ,
+        OPAQUE, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    };
+    use windows::core::w;
+
+    if text.is_empty() {
+        anyhow::bail!("文字为空");
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let dc: HDC = unsafe { CreateCompatibleDC(None) };
+    if dc.0.is_null() {
+        anyhow::bail!("创建文本绘制上下文失败");
+    }
+    let font: HFONT = unsafe {
+        CreateFontW(
+            -(font_px.max(6) as i32),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            FONT_CHARSET(DEFAULT_CHARSET.0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(ANTIALIASED_QUALITY.0),
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    if font.0.is_null() {
+        unsafe {
+            let _ = DeleteDC(dc);
+        }
+        anyhow::bail!("创建字体失败");
+    }
+    let old_font = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
+    unsafe {
+        let _ = SetBkMode(dc, OPAQUE);
+        let _ = SetBkColor(dc, COLORREF(0));
+        let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+    }
+
+    let mut measure = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let measured = unsafe {
+        DrawTextW(
+            dc,
+            &mut wide,
+            &mut measure,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_CALCRECT,
+        )
+    };
+    if measured <= 0 {
+        unsafe {
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteDC(dc);
+        }
+        anyhow::bail!("测量文字尺寸失败");
+    }
+    let pad = 2i32;
+    let width = (measure.right - measure.left).saturating_add(pad * 2).max(1);
+    let height = (measure.bottom - measure.top).saturating_add(pad * 2).max(1);
+    if width > 8192 || height > 4096 {
+        unsafe {
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteDC(dc);
+        }
+        anyhow::bail!("文字过长");
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bitmap = unsafe {
+        CreateDIBSection(
+            Some(dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+    }
+    .map_err(|err| anyhow::anyhow!("创建文本位图失败：{err}"))?;
+    let old_bitmap = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+    let mut draw_rect = RECT {
+        left: pad,
+        top: pad,
+        right: width - pad,
+        bottom: height - pad,
+    };
+    unsafe {
+        DrawTextW(
+            dc,
+            &mut wide,
+            &mut draw_rect,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOCLIP,
+        );
+        let _ = GdiFlush();
+    }
+
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    if !bits.is_null() {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4) };
+        for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let coverage = pixel[1];
+            if coverage > 0 {
+                let offset = index * 4;
+                rgba[offset] = color[0];
+                rgba[offset + 1] = color[1];
+                rgba[offset + 2] = color[2];
+                rgba[offset + 3] = coverage;
+            }
+        }
+    }
+
+    unsafe {
+        SelectObject(dc, old_bitmap);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteDC(dc);
+    }
+    Ok((width as u32, height as u32, rgba))
+}
+
+#[cfg(not(windows))]
+pub fn render_text_patch(
+    _text: &str,
+    _font_px: u32,
+    _color: [u8; 3],
+) -> Result<(u32, u32, Vec<u8>)> {
+    anyhow::bail!("仅支持 Windows")
+}

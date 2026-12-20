@@ -1,4 +1,5 @@
 mod dialogs;
+mod edit_dialog;
 mod save_dialog;
 mod settings_page;
 mod text_input;
@@ -52,6 +53,7 @@ actions!(
         DeleteImage,
         RenameImage,
         ConfirmRename,
+        EditImage,
         InputBackspace,
         InputDelete,
         InputLeft,
@@ -99,7 +101,7 @@ const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const ZOOM_MENU_RIGHT: f32 = 204.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
-const CONTEXT_MENU_HEIGHT: f32 = 266.0;
+const CONTEXT_MENU_HEIGHT: f32 = 296.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -119,6 +121,7 @@ struct Displayed {
     downsampled_from: Option<(u32, u32)>,
     format_label: String,
     file_size: u64,
+    edited: bool,
 }
 
 struct CacheEntry {
@@ -268,6 +271,8 @@ pub struct LumenApp {
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
+    edit_dialog: Option<edit_dialog::EditDialog>,
+    edited_paths: HashSet<PathBuf>,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
     index: usize,
@@ -365,6 +370,8 @@ impl LumenApp {
             context_menu: None,
             rename_dialog: None,
             save_dialog: None,
+            edit_dialog: None,
+            edited_paths: HashSet::new(),
             entries: Vec::new(),
             dir: None,
             index: 0,
@@ -490,6 +497,7 @@ impl LumenApp {
                 }
                 let updated = this.update_in(cx, |this, window, cx| {
                     window.activate_window();
+                    this.cancel_edit_dialog(window, cx);
                     this.cancel_rename_dialog(window, cx);
                     this.cancel_save_dialog(window, cx);
                     for batch in batches {
@@ -642,7 +650,9 @@ impl LumenApp {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() {
+        if self.edit_dialog.is_some() {
+            self.cancel_edit_dialog(window, cx);
+        } else if self.rename_dialog.is_some() {
             self.cancel_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.cancel_save_dialog(window, cx);
@@ -1687,6 +1697,7 @@ impl LumenApp {
                 self.sync_animation(cx);
             }
         } else {
+            let edited = self.edited_paths.contains(&path);
             self.displayed = Some(Displayed {
                 path,
                 image,
@@ -1696,6 +1707,7 @@ impl LumenApp {
                 downsampled_from,
                 format_label,
                 file_size,
+                edited,
             });
             self.tile_cache.borrow_mut().entries.clear();
             self.sticker_pending_bounds = None;
@@ -2355,7 +2367,9 @@ impl LumenApp {
     }
 
     fn modal_open(&self) -> bool {
-        self.rename_dialog.is_some() || self.save_dialog.is_some()
+        self.rename_dialog.is_some()
+            || self.save_dialog.is_some()
+            || self.edit_dialog.is_some()
     }
 
     fn on_viewer_right_click(
@@ -2428,12 +2442,22 @@ impl LumenApp {
         self.open_rename_dialog(window, cx);
     }
 
+    fn on_edit_image(&mut self, _: &EditImage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open || self.modal_open() {
+            return;
+        }
+        self.open_edit_dialog(window, cx);
+    }
+
     fn on_confirm_rename(
         &mut self,
         _: &ConfirmRename,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.edit_dialog.is_some() {
+            return;
+        }
         if self.rename_dialog.is_some() {
             self.confirm_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
@@ -2515,6 +2539,7 @@ impl LumenApp {
         self.thumbs.remove(&path);
         self.thumb_failed.remove(&path);
         self.preload_skipped.remove(&path);
+        self.edited_paths.remove(&path);
         self.in_flight.remove(&path);
         let Some(index) = removed else {
             self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);
@@ -3245,6 +3270,9 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_edit_dialog(event, cx) {
+            return;
+        }
         if self.drag_save_dialog_quality(event, cx) {
             return;
         }
@@ -3306,10 +3334,11 @@ impl LumenApp {
         &mut self,
         _: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.slider_drag = false;
         self.end_save_dialog_quality_drag();
+        self.finish_edit_dialog_drag(cx);
     }
 
     fn update_slider_zoom(&mut self, pointer_x: f32, window: &Window, cx: &mut Context<Self>) {
@@ -4331,6 +4360,16 @@ impl LumenApp {
                     this.open_save_dialog(window, cx);
                 }),
             ))
+            .child(menu_item(
+                "ctx-edit",
+                ICON_CROP,
+                "编辑…",
+                "Ctrl+E",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_edit_dialog(window, cx);
+                }),
+            ))
             .child(horizontal_divider())
             .child(menu_item(
                 "ctx-reveal",
@@ -4429,6 +4468,7 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_save_image_as))
             .on_action(cx.listener(Self::on_delete_image))
             .on_action(cx.listener(Self::on_rename_image))
+            .on_action(cx.listener(Self::on_edit_image))
             .on_action(cx.listener(Self::on_confirm_rename))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -4659,6 +4699,9 @@ impl Render for LumenApp {
             }
         }
 
+        if self.edit_dialog.is_some() {
+            root = root.child(edit_dialog::render(self, window, cx));
+        }
         if self.rename_dialog.is_some() {
             root = root.child(dialogs::render(self, cx));
         }

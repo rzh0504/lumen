@@ -26,6 +26,7 @@ Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, CUR, TIFF, Netpbm (PBM/
 | `F10` | Toggle borderless pin mode (`Esc` exits, drag moves the pinned image) |
 | `Ctrl+C` | Copy the current image to the clipboard |
 | `Ctrl+Shift+S` | Save As with format conversion, quality and estimated size |
+| `Ctrl+E` | Light editor: rotate / mirror / crop / mosaic / annotate |
 | `F2` | Rename the current image |
 | `Delete` | Move the current image to the Recycle Bin and show the next image |
 | Right click | Image menu: copy image / copy path / save as / reveal in Explorer / set as wallpaper / borderless mode / rename / delete |
@@ -45,5 +46,6 @@ Launching `lumen` again forwards the file to the running window.
 - Thumbnails are cached in `%LOCALAPPDATA%\lumen\thumbs`; settings → 性能 can clear the cache.
 - Settings → 文件关联 lists formats by category (位图图像 / 矢量图形 / 视频与动画); toggle the formats to register, then 注册 writes only those to Explorer's "Open with" entries, registered-app capabilities and HKCU class defaults and refreshes the shell. Windows 10/11 keeps an existing per-extension default app (UserChoice), so use 设为默认… to open Lumen's Default Apps page or pick Lumen once under Open with → Always; 取消注册 removes all Lumen entries.
 - GIF / WebP / APNG / WebM animations play automatically (animations over 256 MB decode budgets fall back to the first frame; WebM is capped at 1200 frames and drops alpha).
+- The light editor (`Ctrl+E` or right-click → 编辑…) supports 90° rotation, mirroring, drag-to-crop, mosaic and rectangle / ellipse / arrow / text annotations with undo and reset. Confirming keeps the result in memory and opens Save As (the original file is never overwritten); animated / multi-frame images are not editable yet.
 - SVG is rasterized to a 1024–4096 px long side so zooming stays sharp.
 - Images above 64 megapixels are decoded downscaled (oversized JPEGs via reduced-IDCT); the bottom bar shows `已降采样 原尺寸`.

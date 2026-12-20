@@ -145,6 +145,9 @@ impl LumenApp {
         }
         self.preload_skipped.remove(old);
         self.in_flight.remove(old);
+        if self.edited_paths.remove(old) {
+            self.edited_paths.insert(new.to_path_buf());
+        }
     }
 }
 

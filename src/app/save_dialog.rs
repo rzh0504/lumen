@@ -44,6 +44,7 @@ struct SaveSourceInfo {
 
 pub(super) struct SaveDialog {
     source: PathBuf,
+    edited: bool,
     stem_input: Entity<TextInput>,
     dir: PathBuf,
     format: OutputFormat,
@@ -78,7 +79,11 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<LumenApp>,
     ) {
-        if self.settings_open || self.rename_dialog.is_some() || self.save_dialog.is_some() {
+        if self.settings_open
+            || self.rename_dialog.is_some()
+            || self.save_dialog.is_some()
+            || self.edit_dialog.is_some()
+        {
             return;
         }
         if self.borderless {
@@ -105,6 +110,12 @@ impl LumenApp {
             .unwrap_or_else(|| display_name(&path));
         let input = cx.new(|cx| TextInput::new(cx, stem));
         window.focus(&input.read(cx).focus_handle(cx), cx);
+        let edited = displayed.edited;
+        let (initial_format, initial_estimate) = if edited {
+            (edited_output_format(&path), Estimate::Pending)
+        } else {
+            (OutputFormat::Original, Estimate::Ready(displayed.file_size))
+        };
         let source_info = SaveSourceInfo {
             width: displayed.width,
             height: displayed.height,
@@ -120,14 +131,15 @@ impl LumenApp {
         self.context_menu = None;
         self.save_dialog = Some(SaveDialog {
             source: path,
+            edited,
             stem_input: input,
             dir,
-            format: OutputFormat::Original,
+            format: initial_format,
             tab: SaveTab::Simple,
             quality: 90,
             png_compression: PngCompression::Standard,
             fill: FillColor::White,
-            estimate: Estimate::Ready(source_info.file_size),
+            estimate: initial_estimate,
             estimate_generation: 1,
             error: None,
             confirmed_overwrite: None,
@@ -137,6 +149,9 @@ impl LumenApp {
             source_info,
         });
         cx.notify();
+        if edited {
+            self.refresh_save_estimate(cx);
+        }
     }
 
     pub(super) fn cancel_save_dialog(
@@ -175,7 +190,12 @@ impl LumenApp {
             return;
         }
         let source = dialog.source.clone();
+        let edited = dialog.edited;
         let format = dialog.format;
+        if edited && format == OutputFormat::Original {
+            self.set_save_dialog_error("编辑后的图片需要选择输出格式".into(), cx);
+            return;
+        }
         let options = dialog.encode_options();
         let extension = format.extension(&source);
         let dest = dialog.dir.join(format!("{stem}.{extension}"));
@@ -426,11 +446,26 @@ fn click(
     Box::new(cx.listener(move |this: &mut LumenApp, _: &ClickEvent, _window, cx| f(this, cx)))
 }
 
+fn edited_output_format(path: &Path) -> OutputFormat {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => OutputFormat::Jpeg,
+        Some("webp") => OutputFormat::WebP,
+        Some("bmp") => OutputFormat::Bmp,
+        _ => OutputFormat::Png,
+    }
+}
+
 pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyElement {
     let Some(dialog) = app.save_dialog.as_ref() else {
         return div().into_any_element();
     };
     let format = dialog.format;
+    let edited = dialog.edited;
     let tab = dialog.tab;
     let quality = dialog.quality;
     let png_compression = dialog.png_compression;
@@ -490,6 +525,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
 
     let format_options: Vec<(&'static str, bool, ClickHandler)> = OutputFormat::ALL
         .into_iter()
+        .filter(|option| !edited || *option != OutputFormat::Original)
         .map(|option| {
             (
                 option.label(),
@@ -590,7 +626,9 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
             div().flex().child(segmented("save-format", format_options)),
         ));
 
-    if format == OutputFormat::Original {
+    if edited && tab == SaveTab::Simple {
+        body = body.child(note_line("已应用编辑，将按当前像素重新编码保存".into()));
+    } else if format == OutputFormat::Original {
         body = body.child(note_line(
             format!("直接复制原文件（{}），保留动画与元数据", source_info.format_label),
         ));
