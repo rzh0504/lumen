@@ -10,8 +10,8 @@ mod theme;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
-    size,
+    App, Bounds, KeyBinding, NoAction, TitlebarOptions, WindowBounds, WindowOptions, point,
+    prelude::*, px, size,
 };
 use lumen::core::settings::Settings;
 
@@ -64,6 +64,23 @@ fn main() {
                 KeyBinding::new("delete", app::DeleteImage, None),
                 KeyBinding::new("f2", app::RenameImage, None),
                 KeyBinding::new("enter", app::ConfirmRename, None),
+                KeyBinding::new("0", NoAction {}, Some("TextInput")),
+                KeyBinding::new("1", NoAction {}, Some("TextInput")),
+                KeyBinding::new("=", NoAction {}, Some("TextInput")),
+                KeyBinding::new("-", NoAction {}, Some("TextInput")),
+                KeyBinding::new("space", NoAction {}, Some("TextInput")),
+                KeyBinding::new("shift-space", NoAction {}, Some("TextInput")),
+                KeyBinding::new("up", NoAction {}, Some("TextInput")),
+                KeyBinding::new("down", NoAction {}, Some("TextInput")),
+                KeyBinding::new("pageup", NoAction {}, Some("TextInput")),
+                KeyBinding::new("pagedown", NoAction {}, Some("TextInput")),
+                KeyBinding::new("f2", NoAction {}, Some("TextInput")),
+                KeyBinding::new("f10", NoAction {}, Some("TextInput")),
+                KeyBinding::new("f11", NoAction {}, Some("TextInput")),
+                KeyBinding::new("ctrl-o", NoAction {}, Some("TextInput")),
+                KeyBinding::new("ctrl-shift-o", NoAction {}, Some("TextInput")),
+                KeyBinding::new("ctrl-,", NoAction {}, Some("TextInput")),
+                KeyBinding::new("ctrl-shift-s", NoAction {}, Some("TextInput")),
                 KeyBinding::new("backspace", app::InputBackspace, Some("TextInput")),
                 KeyBinding::new("delete", app::InputDelete, Some("TextInput")),
                 KeyBinding::new("left", app::InputLeft, Some("TextInput")),

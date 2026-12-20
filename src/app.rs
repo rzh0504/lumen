@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
-    Div, Edges, ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Priority, Render,
-    RenderImage, ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window,
+    Div, Edges, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point,
+    Priority, Render, RenderImage, ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, actions, canvas,
     div, point, prelude::*, px, quad, rgb, size, svg, transparent_black,
 };
@@ -244,6 +244,8 @@ pub struct LumenApp {
     filmstrip_visible: bool,
     borderless: bool,
     zoom_menu_open: bool,
+    zoom_input: Option<Entity<text_input::TextInput>>,
+    zoom_input_error: bool,
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
@@ -331,6 +333,8 @@ impl LumenApp {
             filmstrip_visible: false,
             borderless: false,
             zoom_menu_open: false,
+            zoom_input: None,
+            zoom_input_error: false,
             context_menu: None,
             rename_dialog: None,
             save_dialog: None,
@@ -608,9 +612,10 @@ impl LumenApp {
             self.cancel_save_dialog(window, cx);
         } else if self.context_menu.is_some() {
             self.close_context_menu(cx);
-        } else if self.menu_open || self.zoom_menu_open {
+        } else if self.zoom_menu_open {
+            self.close_zoom_menu(window, cx);
+        } else if self.menu_open {
             self.menu_open = false;
-            self.zoom_menu_open = false;
             cx.notify();
         } else if self.settings_open {
             if self.font_list_open {
@@ -633,7 +638,7 @@ impl LumenApp {
         }
         self.borderless_pending = false;
         self.menu_open = false;
-        self.zoom_menu_open = false;
+        self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         self.filmstrip_visible = false;
         self.drag = None;
@@ -1038,7 +1043,7 @@ impl LumenApp {
         }
         self.settings_open = true;
         self.menu_open = false;
-        self.zoom_menu_open = false;
+        self.close_zoom_menu(window, cx);
         self.context_menu = None;
         self.font_list_open = false;
         self.drag = None;
@@ -1318,7 +1323,7 @@ impl LumenApp {
         self.index = index;
         self.target = Some(path.clone());
         self.notice = None;
-        self.zoom_menu_open = false;
+        self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         self.preview = None;
         self.sync_animation(cx);
@@ -1659,7 +1664,7 @@ impl LumenApp {
             self.drag = None;
             self.sticker_drag = None;
             self.notice = None;
-            self.zoom_menu_open = false;
+            self.dismiss_zoom_menu(cx);
             self.anim_frame = 0;
             self.anim_generation += 1;
             self.anim_running = false;
@@ -2253,7 +2258,7 @@ impl LumenApp {
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
-        self.zoom_menu_open = false;
+        self.dismiss_zoom_menu(cx);
         cx.notify();
     }
 
@@ -2314,7 +2319,7 @@ impl LumenApp {
             return;
         }
         self.menu_open = false;
-        self.zoom_menu_open = false;
+        self.dismiss_zoom_menu(cx);
         self.context_menu = Some(event.position);
         cx.notify();
     }
@@ -2384,6 +2389,8 @@ impl LumenApp {
             self.confirm_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.confirm_save_dialog(cx);
+        } else if self.zoom_menu_open && self.zoom_input.is_some() {
+            self.apply_zoom_input(window, cx);
         }
     }
 
@@ -2437,7 +2444,7 @@ impl LumenApp {
             return;
         };
         self.menu_open = false;
-        self.zoom_menu_open = false;
+        self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         if let Err(err) = crate::platform::recycle_path(&path) {
             let message = format!("删除 {} 失败：{err:#}", display_name(&path));
@@ -2663,6 +2670,88 @@ impl LumenApp {
         self.zoom_at_center(1.0 / ZOOM_KEY_FACTOR, window, cx);
     }
 
+    fn current_zoom_percent(&self, window: &Window) -> String {
+        let Some(displayed) = self.displayed.as_ref() else {
+            return "100".into();
+        };
+        let viewer = self.viewer_size(window);
+        let scale = view::effective_scale(
+            self.view_state(),
+            viewer,
+            SizeF {
+                width: displayed.width as f32,
+                height: displayed.height as f32,
+            },
+            window.scale_factor(),
+            self.fit_allow_upscale(),
+        );
+        format!("{}", (scale * 100.0).round().max(1.0) as i32)
+    }
+
+    fn open_zoom_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.borderless || self.displayed.is_none() {
+            return;
+        }
+        self.menu_open = false;
+        self.context_menu = None;
+        self.zoom_menu_open = true;
+        self.zoom_input_error = false;
+        let percent = self.current_zoom_percent(window);
+        let input = cx.new(|cx| text_input::TextInput::new(cx, percent));
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.zoom_input = Some(input);
+        cx.notify();
+    }
+
+    fn close_zoom_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_menu_open = false;
+        self.zoom_input = None;
+        self.zoom_input_error = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn dismiss_zoom_menu(&mut self, cx: &mut Context<Self>) {
+        let had_input = self.zoom_input.take().is_some();
+        self.zoom_menu_open = false;
+        self.zoom_input_error = false;
+        if had_input {
+            let handle = self.window_handle;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |this, window, cx| {
+                    if !this.modal_open() && !this.settings_open && !this.borderless {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn apply_zoom_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.zoom_input.as_ref() else {
+            return;
+        };
+        let text = {
+            let input = input.read(cx);
+            if input.is_composing() {
+                return;
+            }
+            input.text().trim().to_string()
+        };
+        let cleaned = text.trim_end_matches('%').trim();
+        match cleaned.parse::<f32>() {
+            Ok(percent) if percent.is_finite() && percent > 0.0 => {
+                let scale = (percent / 100.0).clamp(view::MIN_SCALE, view::MAX_SCALE);
+                self.close_zoom_menu(window, cx);
+                self.set_zoom_scale(scale, window, cx);
+            }
+            _ => {
+                self.zoom_input_error = true;
+                cx.notify();
+            }
+        }
+    }
+
     fn fit_view(&mut self, cx: &mut Context<Self>) {
         if self.displayed.is_some() {
             self.zoom = ZoomMode::Fit;
@@ -2727,7 +2816,7 @@ impl LumenApp {
     ) {
         if self.menu_open || self.zoom_menu_open || self.context_menu.is_some() {
             self.menu_open = false;
-            self.zoom_menu_open = false;
+            self.dismiss_zoom_menu(cx);
             self.context_menu = None;
             cx.notify();
             return;
@@ -3052,7 +3141,7 @@ impl LumenApp {
                             ICON_MORE,
                             cx.listener(|this, _: &ClickEvent, _window, cx| {
                                 this.menu_open = !this.menu_open;
-                                this.zoom_menu_open = false;
+                                this.dismiss_zoom_menu(cx);
                                 this.context_menu = None;
                                 cx.notify();
                             }),
@@ -3611,11 +3700,12 @@ impl LumenApp {
             .text_size(px(12.))
             .text_color(rgb(palette().text_secondary))
             .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.zoom_menu_open = !this.zoom_menu_open;
-                this.menu_open = false;
-                this.context_menu = None;
-                cx.notify();
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                if this.zoom_menu_open {
+                    this.close_zoom_menu(window, cx);
+                } else {
+                    this.open_zoom_menu(window, cx);
+                }
             }))
             .child(percent)
             .child(
@@ -3846,7 +3936,7 @@ impl LumenApp {
             .absolute()
             .bottom(px(bottom))
             .right(px(ZOOM_MENU_RIGHT))
-            .w(px(140.))
+            .w(px(160.))
             .py(px(4.))
             .flex()
             .flex_col()
@@ -3856,6 +3946,68 @@ impl LumenApp {
             .border_color(rgb(palette().border_strong))
             .shadow_lg()
             .occlude();
+        if let Some(input) = self.zoom_input.clone() {
+            let invalid = self.zoom_input_error;
+            menu = menu
+                .child(
+                    div()
+                        .mx(px(6.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .h(px(28.))
+                                        .px(px(7.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(palette().control_bg))
+                                        .border_1()
+                                        .border_color(rgb(if invalid {
+                                            palette().danger
+                                        } else {
+                                            palette().border_strong
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.))
+                                        .text_color(rgb(palette().text))
+                                        .child(input),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette().text_secondary))
+                                        .child("%"),
+                                ),
+                        )
+                        .when(invalid, |element| {
+                            element.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(palette().danger))
+                                    .child("请输入 1–6400 的数值"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(palette().text_muted))
+                                .child("输入百分比后回车"),
+                        ),
+                )
+                .child(horizontal_divider());
+        }
         for (index, (label, target)) in items.into_iter().enumerate() {
             menu = menu.child(
                 div()
@@ -3872,7 +4024,7 @@ impl LumenApp {
                     .text_color(rgb(palette().text))
                     .hover(|style| style.bg(rgb(palette().surface_hover)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.zoom_menu_open = false;
+                        this.close_zoom_menu(window, cx);
                         match target {
                             None => this.fit_view(cx),
                             Some(scale) => this.set_zoom_scale(scale, window, cx),

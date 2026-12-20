@@ -36,6 +36,8 @@ impl LumenApp {
         window.focus(&input.read(cx).focus_handle(cx), cx);
         self.menu_open = false;
         self.zoom_menu_open = false;
+        self.zoom_input = None;
+        self.zoom_input_error = false;
         self.context_menu = None;
         self.rename_dialog = Some(RenameDialog {
             path,
