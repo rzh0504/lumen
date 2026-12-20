@@ -1,5 +1,5 @@
 mod dialogs;
-mod edit_dialog;
+mod editor;
 mod save_dialog;
 mod settings_page;
 mod text_input;
@@ -269,9 +269,10 @@ pub struct LumenApp {
     interaction_timer_running: bool,
     interaction_generation: u64,
     context_menu: Option<Point<Pixels>>,
+    context_edit_submenu: bool,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
-    edit_dialog: Option<edit_dialog::EditDialog>,
+    editor: Option<editor::Editor>,
     edited_paths: HashSet<PathBuf>,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
@@ -368,9 +369,10 @@ impl LumenApp {
             interaction_timer_running: false,
             interaction_generation: 0,
             context_menu: None,
+            context_edit_submenu: false,
             rename_dialog: None,
             save_dialog: None,
-            edit_dialog: None,
+            editor: None,
             edited_paths: HashSet::new(),
             entries: Vec::new(),
             dir: None,
@@ -497,7 +499,7 @@ impl LumenApp {
                 }
                 let updated = this.update_in(cx, |this, window, cx| {
                     window.activate_window();
-                    this.cancel_edit_dialog(window, cx);
+                    this.cancel_editor(window, cx);
                     this.cancel_rename_dialog(window, cx);
                     this.cancel_save_dialog(window, cx);
                     for batch in batches {
@@ -650,9 +652,7 @@ impl LumenApp {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_dialog.is_some() {
-            self.cancel_edit_dialog(window, cx);
-        } else if self.rename_dialog.is_some() {
+        if self.rename_dialog.is_some() {
             self.cancel_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.cancel_save_dialog(window, cx);
@@ -663,6 +663,8 @@ impl LumenApp {
         } else if self.menu_open {
             self.menu_open = false;
             cx.notify();
+        } else if self.editor.is_some() {
+            self.cancel_editor(window, cx);
         } else if self.settings_open {
             if self.font_list_open {
                 self.font_list_open = false;
@@ -2369,7 +2371,26 @@ impl LumenApp {
     fn modal_open(&self) -> bool {
         self.rename_dialog.is_some()
             || self.save_dialog.is_some()
-            || self.edit_dialog.is_some()
+            || self.editor.is_some()
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_edit_submenu = false;
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn collapse_edit_submenu(
+        &mut self,
+        _: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_edit_submenu {
+            self.context_edit_submenu = false;
+            cx.notify();
+        }
     }
 
     fn on_viewer_right_click(
@@ -2378,19 +2399,19 @@ impl LumenApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open || self.borderless || self.modal_open() || self.current_path().is_none() {
+        if self.settings_open
+            || self.borderless
+            || self.rename_dialog.is_some()
+            || self.save_dialog.is_some()
+            || self.current_path().is_none()
+        {
             return;
         }
         self.menu_open = false;
         self.dismiss_zoom_menu(cx);
+        self.context_edit_submenu = false;
         self.context_menu = Some(event.position);
         cx.notify();
-    }
-
-    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
-            cx.notify();
-        }
     }
 
     fn on_context_backdrop_right(
@@ -2399,7 +2420,12 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open || self.borderless || self.current_path().is_none() {
+        if self.settings_open
+            || self.borderless
+            || self.rename_dialog.is_some()
+            || self.save_dialog.is_some()
+            || self.current_path().is_none()
+        {
             self.close_context_menu(cx);
             return;
         }
@@ -2407,6 +2433,7 @@ impl LumenApp {
         let y = f32::from(event.position.y);
         let in_viewer = y >= TITLEBAR_HEIGHT && y <= viewport.height - BOTTOM_BAR_HEIGHT;
         if in_viewer {
+            self.context_edit_submenu = false;
             self.context_menu = Some(event.position);
             cx.notify();
         } else {
@@ -2446,7 +2473,7 @@ impl LumenApp {
         if self.settings_open || self.modal_open() {
             return;
         }
-        self.open_edit_dialog(window, cx);
+        self.open_editor(editor::EditTool::None, window, cx);
     }
 
     fn on_confirm_rename(
@@ -2455,9 +2482,6 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.edit_dialog.is_some() {
-            return;
-        }
         if self.rename_dialog.is_some() {
             self.confirm_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
@@ -2630,6 +2654,13 @@ impl LumenApp {
     }
 
     fn image_size(&self) -> Option<SizeF> {
+        if let Some(editor) = self.editor.as_ref() {
+            let (width, height) = editor.dimensions();
+            return Some(SizeF {
+                width: width as f32,
+                height: height as f32,
+            });
+        }
         self.displayed.as_ref().map(|displayed| SizeF {
             width: displayed.width as f32,
             height: displayed.height as f32,
@@ -2751,17 +2782,14 @@ impl LumenApp {
     }
 
     fn current_zoom_percent(&self, window: &Window) -> String {
-        let Some(displayed) = self.displayed.as_ref() else {
+        let Some(image_size) = self.image_size() else {
             return "100".into();
         };
         let viewer = self.viewer_size(window);
         let scale = view::effective_scale(
             self.view_state(),
             viewer,
-            SizeF {
-                width: displayed.width as f32,
-                height: displayed.height as f32,
-            },
+            image_size,
             window.scale_factor(),
             self.fit_allow_upscale(),
         );
@@ -2774,6 +2802,7 @@ impl LumenApp {
         }
         self.menu_open = false;
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.zoom_menu_open = true;
         self.zoom_input_error = false;
         let percent = self.current_zoom_percent(window);
@@ -3052,19 +3081,19 @@ impl LumenApp {
     }
 
     fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && !self.modal_open() {
+        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
             self.zoom_in_step(window, cx);
         }
     }
 
     fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && !self.modal_open() {
+        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
             self.zoom_out_step(window, cx);
         }
     }
 
     fn on_zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.modal_open() {
+        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
             return;
         }
         if self.borderless {
@@ -3077,7 +3106,7 @@ impl LumenApp {
     }
 
     fn on_zoom_actual(&mut self, _: &ZoomActual, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.modal_open() {
+        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
             return;
         }
         if self.borderless {
@@ -3098,11 +3127,22 @@ impl LumenApp {
         if self.menu_open || self.zoom_menu_open || self.context_menu.is_some() {
             self.menu_open = false;
             self.dismiss_zoom_menu(cx);
-            self.context_menu = None;
+            self.close_context_menu(cx);
             cx.notify();
             return;
         }
         if self.displayed.is_none() || event.button != MouseButton::Left {
+            return;
+        }
+        if let Some(tool) = self.editor.as_ref().map(|editor| editor.tool())
+            && tool != editor::EditTool::None
+        {
+            if tool == editor::EditTool::Text {
+                window.prevent_default();
+            }
+            self.cancel_zoom_animation();
+            self.drag = None;
+            self.begin_editor_pointer(event, window, cx);
             return;
         }
         if self.borderless {
@@ -3156,6 +3196,9 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_editor(event, window, cx) {
+            return;
+        }
         if self.borderless {
             let Some(start) = self.sticker_drag else {
                 return;
@@ -3212,6 +3255,7 @@ impl LumenApp {
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let dragged = self.drag.take().is_some();
         let sticker = self.sticker_drag.take().is_some();
+        self.finish_editor_drag(cx);
         if dragged || sticker {
             cx.notify();
         }
@@ -3270,7 +3314,10 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drag_edit_dialog(event, cx) {
+        if self.drag_editor(event, window, cx) {
+            return;
+        }
+        if self.editor.is_some() {
             return;
         }
         if self.drag_save_dialog_quality(event, cx) {
@@ -3338,7 +3385,7 @@ impl LumenApp {
     ) {
         self.slider_drag = false;
         self.end_save_dialog_quality_drag();
-        self.finish_edit_dialog_drag(cx);
+        self.finish_editor_drag(cx);
     }
 
     fn update_slider_zoom(&mut self, pointer_x: f32, window: &Window, cx: &mut Context<Self>) {
@@ -3372,6 +3419,13 @@ impl LumenApp {
                 ICON_CHEVRON_LEFT,
                 cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
             ))
+        } else if let Some(editor) = self.editor.as_ref() {
+            div().flex().items_center().h_full().pl(px(6.)).child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette().text_secondary))
+                    .child(format!("编辑中 · {}", editor.active_tool_label())),
+            )
         } else {
             div().flex().items_center().child(icon_button(
                 "title-menu",
@@ -3461,6 +3515,10 @@ impl LumenApp {
         let total = viewport_size(window);
         self.last_viewport_width = total.width;
         let pixel_scale = window.scale_factor();
+
+        if !self.borderless && self.editor.is_some() && self.displayed.is_some() {
+            return self.render_editor_viewer(window, cx);
+        }
 
         if !self.borderless
             && let Some(preview) = self.preview.as_ref()
@@ -3849,16 +3907,27 @@ impl LumenApp {
     fn render_bottom_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let viewer = self.viewer_size(window);
         let pixel_scale = window.scale_factor();
+        let editing = self.editor.is_some();
+        let dims = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.dimensions())
+            .or_else(|| {
+                self.displayed
+                    .as_ref()
+                    .map(|displayed| (displayed.width, displayed.height))
+            });
         let scale = self
             .displayed
             .as_ref()
             .map(|displayed| {
+                let (width, height) = dims.unwrap_or((displayed.width, displayed.height));
                 view::effective_scale(
                     self.view_state(),
                     viewer,
                     SizeF {
-                        width: displayed.width as f32,
-                        height: displayed.height as f32,
+                        width: width as f32,
+                        height: height as f32,
                     },
                     pixel_scale,
                     self.fit_allow_upscale(),
@@ -3866,7 +3935,6 @@ impl LumenApp {
             })
             .unwrap_or(1.0);
         let percent = format!("{}%", (scale * 100.0).round() as i32);
-
         let mut left = div()
             .flex()
             .items_center()
@@ -3884,20 +3952,24 @@ impl LumenApp {
                         .size(px(14.))
                         .text_color(rgb(palette().text_muted)),
                 )
-                .child(div().flex_none().child(displayed.format_label.clone()))
-                .child(
+                .child(div().flex_none().child(displayed.format_label.clone()));
+            if let Some((width, height)) = dims {
+                left = left.child(
                     div()
                         .flex_none()
                         .text_color(rgb(palette().text_muted))
-                        .child(format!("{} × {}", displayed.width, displayed.height)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(palette().text_muted))
-                        .child(format_bytes(displayed.file_size)),
+                        .child(format!("{} × {}", width, height)),
                 );
-            if let Some((source_width, source_height)) = displayed.downsampled_from {
+            }
+            left = left.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(palette().text_muted))
+                    .child(format_bytes(displayed.file_size)),
+            );
+            if !editing
+                && let Some((source_width, source_height)) = displayed.downsampled_from
+            {
                 left = left.child(
                     div()
                         .flex_none()
@@ -3907,8 +3979,32 @@ impl LumenApp {
             }
         }
 
-        let center = if self.entries.is_empty() {
+        let center: AnyElement = if let Some(editor) = self.editor.as_ref() {
+            let (text, color) = match editor.error_text() {
+                Some(error) => (error.to_string(), palette().danger),
+                None => (editor.hint().to_string(), palette().text_secondary),
+            };
             div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(140.))
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(color))
+                        .child(text),
+                )
+                .into_any_element()
+        } else if self.entries.is_empty() {
+            div().into_any_element()
         } else {
             div()
                 .absolute()
@@ -3925,66 +4021,75 @@ impl LumenApp {
                         .text_color(rgb(palette().text_muted))
                         .child(format!("{} / {}", self.index + 1, self.entries.len())),
                 )
+                .into_any_element()
         };
 
-        let zoom_button = div()
-            .id("bb-zoom-menu")
-            .w(px(72.))
-            .h(px(28.))
-            .px(px(8.))
-            .rounded(px(4.))
+        let right = div()
             .flex()
             .items_center()
-            .justify_center()
             .gap(px(4.))
-            .cursor_pointer()
-            .occlude()
-            .text_size(px(12.))
-            .text_color(rgb(palette().text_secondary))
-            .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                if this.zoom_menu_open {
-                    this.close_zoom_menu(window, cx);
-                } else {
-                    this.open_zoom_menu(window, cx);
-                }
-            }))
-            .child(percent)
             .child(
-                svg()
-                    .path(ICON_CHEVRON_DOWN)
-                    .size(px(12.))
-                    .text_color(rgb(palette().text_muted)),
-            );
-
-        let fit_active = matches!(self.zoom, ZoomMode::Fit);
-        let fit_button = div()
-            .id("bb-fit")
-            .h(px(28.))
-            .px(px(9.))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .occlude()
-            .text_size(px(12.))
-            .text_color(rgb(if fit_active {
-                palette().accent
-            } else {
-                palette().text_secondary
-            }))
-            .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.fit_view(window, cx)))
-            .child("适应");
-        let fullscreen_button = icon_button(
-            "bb-fullscreen",
-            ICON_FULLSCREEN,
-            cx.listener(|_, _: &ClickEvent, window, _cx| {
-                window.toggle_fullscreen();
-            }),
-        );
-        let slider = self.render_zoom_slider(scale, cx);
+                div()
+                    .id("bb-zoom-menu")
+                    .w(px(72.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .occlude()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().text_secondary))
+                    .hover(|style| style.bg(rgb(palette().surface_hover)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.zoom_menu_open {
+                            this.close_zoom_menu(window, cx);
+                        } else {
+                            this.open_zoom_menu(window, cx);
+                        }
+                    }))
+                    .child(percent)
+                    .child(
+                        svg()
+                            .path(ICON_CHEVRON_DOWN)
+                            .size(px(12.))
+                            .text_color(rgb(palette().text_muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bb-fit")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .occlude()
+                    .text_size(px(12.))
+                    .text_color(rgb(if matches!(self.zoom, ZoomMode::Fit) {
+                        palette().accent
+                    } else {
+                        palette().text_secondary
+                    }))
+                    .hover(|style| style.bg(rgb(palette().surface_hover)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.fit_view(window, cx)
+                    }))
+                    .child("适应"),
+            )
+            .child(self.render_zoom_slider(scale, cx))
+            .child(icon_button(
+                "bb-fullscreen",
+                ICON_FULLSCREEN,
+                cx.listener(|_, _: &ClickEvent, window, _cx| {
+                    window.toggle_fullscreen();
+                }),
+            ));
 
         div()
             .id("lumen-bottombar")
@@ -4003,16 +4108,7 @@ impl LumenApp {
             .pr(px(8.))
             .child(left)
             .child(center)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(zoom_button)
-                    .child(fit_button)
-                    .child(slider)
-                    .child(fullscreen_button),
-            )
+            .child(right)
     }
 
     fn render_zoom_slider(&mut self, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -4296,10 +4392,6 @@ impl LumenApp {
             return div().into_any_element();
         };
         let viewport = window.viewport_size();
-        let max_x = (f32::from(viewport.width) - CONTEXT_MENU_WIDTH - 4.0).max(4.0);
-        let max_y = (f32::from(viewport.height) - CONTEXT_MENU_HEIGHT - 4.0).max(4.0);
-        let x = f32::from(position.x).clamp(4.0, max_x);
-        let y = f32::from(position.y).clamp(4.0, max_y);
         let backdrop = div()
             .id("context-menu-backdrop")
             .absolute()
@@ -4314,6 +4406,67 @@ impl LumenApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(Self::on_context_backdrop_right),
+            );
+        let mut overlay = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .child(backdrop);
+        if self.editor.is_some() {
+            overlay = overlay.child(editor::render_edit_menu(self, window, cx));
+            return overlay.into_any_element();
+        }
+        let max_x = (f32::from(viewport.width) - CONTEXT_MENU_WIDTH - 4.0).max(4.0);
+        let max_y = (f32::from(viewport.height) - CONTEXT_MENU_HEIGHT - 4.0).max(4.0);
+        let x = f32::from(position.x).clamp(4.0, max_x);
+        let y = f32::from(position.y).clamp(4.0, max_y);
+        let submenu_open = self.context_edit_submenu;
+        let edit_item = div()
+            .id("ctx-edit")
+            .h(px(30.))
+            .mx(px(4.))
+            .px(px(8.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .occlude()
+            .text_size(px(13.))
+            .text_color(rgb(palette().text))
+            .when(submenu_open, |element| {
+                element.bg(rgb(palette().surface_active))
+            })
+            .hover(|style| style.bg(rgb(palette().surface_hover)))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _window, cx| {
+                if !this.context_edit_submenu {
+                    this.context_edit_submenu = true;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.context_edit_submenu = true;
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .path(ICON_CROP)
+                    .size(px(14.))
+                    .text_color(rgb(palette().text_muted)),
+            )
+            .child(div().flex_1().child("编辑"))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().text_muted))
+                    .child("Ctrl+E"),
+            )
+            .child(
+                svg()
+                    .path(ICON_CHEVRON_RIGHT)
+                    .size(px(12.))
+                    .text_color(rgb(palette().text_muted)),
             );
         let menu = div()
             .id("lumen-context-menu")
@@ -4330,106 +4483,129 @@ impl LumenApp {
             .flex()
             .flex_col()
             .occlude()
-            .child(menu_item(
-                "ctx-copy-image",
-                ICON_COPY,
-                "复制图片",
-                "Ctrl+C",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_context_menu(cx);
-                    this.copy_current_image(cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-copy-path",
-                ICON_LINK,
-                "复制路径",
-                "",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_context_menu(cx);
-                    this.copy_current_path(cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-save-as",
-                ICON_FILE,
-                "另存为…",
-                "Ctrl+Shift+S",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_context_menu(cx);
-                    this.open_save_dialog(window, cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-edit",
-                ICON_CROP,
-                "编辑…",
-                "Ctrl+E",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_context_menu(cx);
-                    this.open_edit_dialog(window, cx);
-                }),
-            ))
+            .child(
+                menu_item(
+                    "ctx-copy-image",
+                    ICON_COPY,
+                    "复制图片",
+                    "Ctrl+C",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_context_menu(cx);
+                        this.copy_current_image(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(
+                menu_item(
+                    "ctx-copy-path",
+                    ICON_LINK,
+                    "复制路径",
+                    "",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_context_menu(cx);
+                        this.copy_current_path(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(
+                menu_item(
+                    "ctx-save-as",
+                    ICON_FILE,
+                    "另存为…",
+                    "Ctrl+Shift+S",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_save_dialog(window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(edit_item)
             .child(horizontal_divider())
-            .child(menu_item(
-                "ctx-reveal",
-                ICON_FOLDER,
-                "在资源管理器中显示",
-                "",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_context_menu(cx);
-                    this.reveal_current_in_explorer(cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-wallpaper",
-                ICON_IMAGE,
-                "设为桌面壁纸",
-                "",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_context_menu(cx);
-                    this.set_current_wallpaper(cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-borderless",
-                ICON_MAXIMIZE,
-                "无边框模式",
-                "F10",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_context_menu(cx);
-                    this.toggle_borderless(window, cx);
-                }),
-            ))
+            .child(
+                menu_item(
+                    "ctx-reveal",
+                    ICON_FOLDER,
+                    "在资源管理器中显示",
+                    "",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_context_menu(cx);
+                        this.reveal_current_in_explorer(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(
+                menu_item(
+                    "ctx-wallpaper",
+                    ICON_IMAGE,
+                    "设为桌面壁纸",
+                    "",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_context_menu(cx);
+                        this.set_current_wallpaper(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(
+                menu_item(
+                    "ctx-borderless",
+                    ICON_MAXIMIZE,
+                    "无边框模式",
+                    "F10",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_context_menu(cx);
+                        this.toggle_borderless(window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
             .child(horizontal_divider())
-            .child(menu_item(
-                "ctx-rename",
-                ICON_PENCIL,
-                "重命名",
-                "F2",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_context_menu(cx);
-                    this.open_rename_dialog(window, cx);
-                }),
-            ))
-            .child(menu_item(
-                "ctx-delete",
-                ICON_TRASH,
-                "删除到回收站",
-                "Delete",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_context_menu(cx);
-                    this.delete_current_image(cx);
-                }),
-            ));
-        div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .size_full()
-            .child(backdrop)
-            .child(menu)
-            .into_any_element()
+            .child(
+                menu_item(
+                    "ctx-rename",
+                    ICON_PENCIL,
+                    "重命名",
+                    "F2",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_rename_dialog(window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            )
+            .child(
+                menu_item(
+                    "ctx-delete",
+                    ICON_TRASH,
+                    "删除到回收站",
+                    "Delete",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.close_context_menu(cx);
+                        this.delete_current_image(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
+            );
+        overlay = overlay.child(menu);
+        if submenu_open {
+            let sub_width = editor::TOOL_SUBMENU_WIDTH;
+            let sub_height = editor::TOOL_SUBMENU_HEIGHT;
+            let right_edge = x + CONTEXT_MENU_WIDTH - 2.0;
+            let sub_x = if right_edge + sub_width <= f32::from(viewport.width) - 4.0 {
+                right_edge
+            } else {
+                (x - sub_width + 2.0).max(4.0)
+            };
+            let row_top = y + 4.0 + 3.0 * 30.0;
+            let sub_y = (row_top - 4.0)
+                .clamp(4.0, (f32::from(viewport.height) - sub_height - 4.0).max(4.0));
+            overlay = overlay.child(editor::render_tool_submenu(sub_x, sub_y, cx));
+        }
+        overlay.into_any_element()
     }
 }
 
@@ -4493,10 +4669,18 @@ impl Render for LumenApp {
         } else {
             let viewer = self.render_viewer(window, cx);
             let mut viewer_area = div().flex_1().min_h(px(0.)).relative().child(viewer);
-            if !self.borderless && self.entries.len() > 1 && self.filmstrip_visible {
+            if !self.borderless
+                && self.editor.is_none()
+                && self.entries.len() > 1
+                && self.filmstrip_visible
+            {
                 viewer_area = viewer_area.child(self.render_filmstrip(cx));
             }
             root = root.child(viewer_area);
+            if self.editor.is_some() {
+                root = root.child(editor::render_toolbar(self, cx));
+                root = root.child(editor::render_text_overlay(self, cx));
+            }
             if self.borderless {
                 if window.is_window_hovered() && self.borderless_hover_top {
                     let name = self
@@ -4677,7 +4861,7 @@ impl Render for LumenApp {
             } else {
                 let bottom_bar = self.render_bottom_bar(window, cx);
                 root = root.child(bottom_bar);
-                if self.menu_open {
+                if self.menu_open && self.editor.is_none() {
                     root = root.child(self.render_menu(cx));
                 }
                 if self.zoom_menu_open && self.displayed.is_some() {
@@ -4699,14 +4883,14 @@ impl Render for LumenApp {
             }
         }
 
-        if self.edit_dialog.is_some() {
-            root = root.child(edit_dialog::render(self, window, cx));
-        }
         if self.rename_dialog.is_some() {
             root = root.child(dialogs::render(self, cx));
         }
         if self.save_dialog.is_some() {
             root = root.child(save_dialog::render(self, cx));
+        }
+        if self.editor.as_ref().is_some_and(|editor| editor.dragging()) {
+            root = root.child(editor::render_drag_layer(cx));
         }
 
         if let Some(notice) = &self.notice {

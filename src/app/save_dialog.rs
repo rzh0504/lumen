@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, Entity, Focusable,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Stateful,
-    Window, canvas, div, point, prelude::*, px, quad, rgb, size,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Stateful, Window, canvas, div, point, prelude::*, px, quad, rgb, size,
 };
 use lumen::core::encode::{self, EncodeOptions, FillColor, OutputFormat, PngCompression};
 use lumen::core::fileops;
@@ -82,7 +82,7 @@ impl LumenApp {
         if self.settings_open
             || self.rename_dialog.is_some()
             || self.save_dialog.is_some()
-            || self.edit_dialog.is_some()
+            || self.editor.is_some()
         {
             return;
         }
@@ -426,6 +426,7 @@ impl LumenApp {
             if let Some(dialog) = self.save_dialog.as_mut() {
                 dialog.quality_dragging = false;
             }
+            cx.notify();
             return true;
         }
         self.begin_save_dialog_quality_drag(f32::from(event.position.x), cx);
@@ -476,6 +477,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
     let dir_text = dialog.dir.display().to_string();
     let input = dialog.stem_input.clone();
     let quality_bounds = dialog.quality_bounds.clone();
+    let quality_dragging = dialog.quality_dragging;
     let error = dialog.error.clone();
     let source_info = dialog.source_info.clone();
 
@@ -857,7 +859,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
             ),
     );
 
-    div()
+    let mut overlay = div()
         .absolute()
         .left_0()
         .top_0()
@@ -885,8 +887,30 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                         .p(px(18.))
                         .child(body),
                 ),
-        )
-        .into_any_element()
+        );
+    if quality_dragging {
+        overlay = overlay.child(
+            div()
+                .id("save-drag-layer")
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full()
+                .on_mouse_move(
+                    cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                        this.drag_save_dialog_quality(event, cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                        this.end_save_dialog_quality_drag();
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
+    overlay.into_any_element()
 }
 
 fn form_row(label: &'static str, content: impl IntoElement) -> gpui::Div {
