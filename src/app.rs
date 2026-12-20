@@ -99,7 +99,7 @@ const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const ZOOM_MENU_RIGHT: f32 = 204.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
-const CONTEXT_MENU_HEIGHT: f32 = 236.0;
+const CONTEXT_MENU_HEIGHT: f32 = 266.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -292,7 +292,6 @@ pub struct LumenApp {
     anim_running: bool,
     window_active: bool,
     window_visible: bool,
-    menu_open: bool,
     notice_generation: u64,
     borderless_return_bounds: Option<Bounds<Pixels>>,
     borderless_fit_area: Option<SizeF>,
@@ -389,7 +388,6 @@ impl LumenApp {
             anim_running: false,
             window_active: window.is_window_active(),
             window_visible: window.is_visible(),
-            menu_open: false,
             notice_generation: 0,
             borderless_return_bounds: None,
             borderless_fit_area: None,
@@ -642,9 +640,6 @@ impl LumenApp {
             self.close_context_menu(cx);
         } else if self.zoom_menu_open {
             self.close_zoom_menu(window, cx);
-        } else if self.menu_open {
-            self.menu_open = false;
-            cx.notify();
         } else if self.settings_open {
             if self.font_list_open {
                 self.font_list_open = false;
@@ -665,7 +660,6 @@ impl LumenApp {
             return;
         }
         self.borderless_pending = false;
-        self.menu_open = false;
         self.dismiss_zoom_menu(cx);
         self.zoom_osd = None;
         self.cancel_zoom_animation();
@@ -1073,7 +1067,6 @@ impl LumenApp {
             self.set_borderless(false, window, cx);
         }
         self.settings_open = true;
-        self.menu_open = false;
         self.close_zoom_menu(window, cx);
         self.zoom_osd = None;
         self.cancel_zoom_animation();
@@ -2297,12 +2290,6 @@ impl LumenApp {
 
     // ----- menu / associations -----
 
-    fn close_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = false;
-        self.dismiss_zoom_menu(cx);
-        cx.notify();
-    }
-
     fn register_associations(&mut self, cx: &mut Context<Self>) {
         let selected = self.settings.selected_association_ids();
         let extensions: Vec<&'static str> = formats::all_formats()
@@ -2359,7 +2346,6 @@ impl LumenApp {
         if self.settings_open || self.borderless || self.modal_open() || self.current_path().is_none() {
             return;
         }
-        self.menu_open = false;
         self.dismiss_zoom_menu(cx);
         self.context_menu = Some(event.position);
         cx.notify();
@@ -2484,7 +2470,6 @@ impl LumenApp {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
-        self.menu_open = false;
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         if let Err(err) = crate::platform::recycle_path(&path) {
@@ -2739,7 +2724,6 @@ impl LumenApp {
         if self.borderless || self.displayed.is_none() {
             return;
         }
-        self.menu_open = false;
         self.context_menu = None;
         self.zoom_menu_open = true;
         self.zoom_input_error = false;
@@ -3062,8 +3046,7 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_open || self.zoom_menu_open || self.context_menu.is_some() {
-            self.menu_open = false;
+        if self.zoom_menu_open || self.context_menu.is_some() {
             self.dismiss_zoom_menu(cx);
             self.context_menu = None;
             cx.notify();
@@ -3388,16 +3371,6 @@ impl LumenApp {
                             ICON_GEAR,
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_settings(window, cx)
-                            }),
-                        ))
-                        .child(icon_button(
-                            "title-menu",
-                            ICON_MORE,
-                            cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                this.menu_open = !this.menu_open;
-                                this.dismiss_zoom_menu(cx);
-                                this.context_menu = None;
-                                cx.notify();
                             }),
                         )),
                 )
@@ -4111,76 +4084,6 @@ impl LumenApp {
             )
     }
 
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("lumen-menu")
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT + 4.))
-            .right(px(8.))
-            .w(px(228.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .bg(rgb(palette().surface_elevated))
-            .border_1()
-            .border_color(rgb(palette().border_strong))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .occlude()
-            .child(menu_item(
-                "menu-open-file",
-                ICON_FILE,
-                "打开文件",
-                "Ctrl+O",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_menu(cx);
-                    this.pick_file(cx);
-                }),
-            ))
-            .child(menu_item(
-                "menu-open-folder",
-                ICON_FOLDER,
-                "打开文件夹",
-                "Ctrl+Shift+O",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_menu(cx);
-                    this.pick_folder(cx);
-                }),
-            ))
-            .child(horizontal_divider())
-            .child(menu_item(
-                "menu-settings",
-                ICON_GEAR,
-                "设置",
-                "Ctrl+,",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_menu(cx);
-                    this.open_settings(window, cx);
-                }),
-            ))
-            .child(menu_item(
-                "menu-borderless",
-                ICON_MAXIMIZE,
-                "无边框模式",
-                "F10",
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_menu(cx);
-                    this.toggle_borderless(window, cx);
-                }),
-            ))
-            .child(horizontal_divider())
-            .child(menu_item(
-                "menu-quit",
-                ICON_CLOSE,
-                "退出",
-                "",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.close_menu(cx);
-                    cx.quit();
-                }),
-            ))
-    }
-
     fn render_zoom_menu(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let items: [(&'static str, Option<f32>); 5] = [
             ("适应窗口", None),
@@ -4389,6 +4292,16 @@ impl LumenApp {
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.close_context_menu(cx);
                     this.set_current_wallpaper(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-borderless",
+                ICON_MAXIMIZE,
+                "无边框模式",
+                "F10",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.toggle_borderless(window, cx);
                 }),
             ))
             .child(horizontal_divider())
@@ -4666,9 +4579,6 @@ impl Render for LumenApp {
             } else {
                 let bottom_bar = self.render_bottom_bar(window, cx);
                 root = root.child(bottom_bar);
-                if self.menu_open {
-                    root = root.child(self.render_menu(cx));
-                }
                 if self.zoom_menu_open && self.displayed.is_some() {
                     root = root.child(self.render_zoom_menu(cx));
                 }

@@ -34,7 +34,6 @@ impl LumenApp {
             .unwrap_or_else(|| display_name(&path));
         let input = cx.new(|cx| TextInput::new(cx, stem));
         window.focus(&input.read(cx).focus_handle(cx), cx);
-        self.menu_open = false;
         self.zoom_menu_open = false;
         self.zoom_input = None;
         self.zoom_input_error = false;

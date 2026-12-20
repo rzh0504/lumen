@@ -28,7 +28,7 @@ Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, TIFF, SVG, WebM (Window
 | `Ctrl+Shift+S` | Save As with format conversion, quality and estimated size |
 | `F2` | Rename the current image |
 | `Delete` | Move the current image to the Recycle Bin and show the next image |
-| Right click | Image menu: copy image / copy path / save as / reveal in Explorer / set as wallpaper / rename / delete |
+| Right click | Image menu: copy image / copy path / save as / reveal in Explorer / set as wallpaper / borderless mode / rename / delete |
 | Mouse wheel | Zoom at cursor |
 | Drag | Pan when zoomed (normal mode), move the pinned image (borderless) |
 | Double click | Toggle fit / 100% |
