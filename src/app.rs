@@ -415,6 +415,14 @@ impl LumenApp {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            if !this.window_active
+                && (this.menu_open || this.context_menu.is_some() || this.zoom_menu_open)
+            {
+                this.menu_open = false;
+                this.close_context_menu(cx);
+                this.dismiss_zoom_menu(cx);
+                cx.notify();
+            }
             this.sync_animation(cx);
         })
         .detach();
@@ -3743,7 +3751,7 @@ impl LumenApp {
                 empty_state(
                     "拖入图片或文件夹".into(),
                     Some("或按 Ctrl+O 打开文件、Ctrl+Shift+O 打开文件夹"),
-                    Some("支持 JPEG、PNG、WebP、GIF、APNG、SVG、WebM · Ctrl+, 打开设置"),
+                    None,
                     palette().text,
                 )
                 .into_any_element()
@@ -4051,8 +4059,23 @@ impl LumenApp {
             )
     }
 
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
+    fn render_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let backdrop = div()
+            .id("lumen-menu-backdrop")
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_menu(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_menu(cx)),
+            );
+        let menu = div()
             .id("lumen-menu")
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 4.))
@@ -4108,7 +4131,15 @@ impl LumenApp {
                     this.close_menu(cx);
                     cx.quit();
                 }),
-            ))
+            ));
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size_full()
+            .child(backdrop)
+            .child(menu)
+            .into_any_element()
     }
 
     fn render_zoom_menu(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
