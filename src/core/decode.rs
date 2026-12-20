@@ -188,7 +188,7 @@ fn decoded_from_webm_frames(mut frames: Vec<(RasterImage, u32)>) -> Result<Decod
 }
 
 pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedFile> {
-    let format = image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))?;
+    let format = detect_format(bytes)?;
     if let Some(animation) = decode_animation(bytes, format)? {
         return Ok(DecodedFile::Animation(animation));
     }
@@ -196,7 +196,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedFile> {
 }
 
 pub fn decode_still_bytes(bytes: &[u8]) -> Result<RasterImage> {
-    let format = image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))?;
+    let format = detect_format(bytes)?;
     decode_still_with_format(bytes, format)
 }
 
@@ -205,8 +205,16 @@ pub fn decode_still_bytes_fit(
     max_width: u32,
     max_height: u32,
 ) -> Result<RasterImage> {
-    let format = image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))?;
+    let format = detect_format(bytes)?;
     decode_still_with_format_fit(bytes, format, Some((max_width, max_height)))
+}
+
+fn detect_format(bytes: &[u8]) -> Result<ImageFormat> {
+    // CUR shares the ICO layout with type 2 and decodes through the ICO decoder.
+    if bytes.starts_with(&[0, 0, 2, 0]) {
+        return Ok(ImageFormat::Ico);
+    }
+    image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))
 }
 
 pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
@@ -215,12 +223,22 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
 
 /// Reads only the image header to estimate dimensions without decoding pixels.
 pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
+    if let Some(dimensions) = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
         .into_dimensions()
         .ok()
+    {
+        return Some(dimensions);
+    }
+    if formats::is_cur(path) {
+        let file = std::io::BufReader::new(fs::File::open(path).ok()?);
+        return image::ImageReader::with_format(file, ImageFormat::Ico)
+            .into_dimensions()
+            .ok();
+    }
+    None
 }
 
 fn decode_animation(bytes: &[u8], format: ImageFormat) -> Result<Option<Animation>> {
@@ -307,6 +325,9 @@ fn decode_still_with_format_fit(
     if format == ImageFormat::Jpeg {
         return decode_jpeg_bgra(bytes, fit);
     }
+    if format == ImageFormat::Hdr {
+        return decode_hdr_bgra(bytes);
+    }
     match format {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes))?;
@@ -369,6 +390,56 @@ fn decode_still_with_format_fit(
         bgra: rgba.into_raw(),
         downsampled_from,
     })
+}
+
+/// Decodes Radiance HDR and tone maps linear floats into 8-bit BGRA for display.
+fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
+    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Hdr)
+        .into_decoder()
+        .context("创建 HDR 解码器失败")?;
+    let (source_width, source_height) = decoder.dimensions();
+    let pixels = source_width as u64 * source_height as u64;
+    if pixels > NON_JPEG_HARD_LIMIT {
+        bail!("图片尺寸过大（{source_width}×{source_height}）");
+    }
+    let image = DynamicImage::from_decoder(decoder).context("解码 HDR 失败")?;
+    let rgb = image.into_rgb32f();
+    let (width, height) = rgb.dimensions();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for pixel in rgb.pixels() {
+        let [r, g, b] = pixel.0;
+        rgba.extend_from_slice(&[tone_map_hdr(r), tone_map_hdr(g), tone_map_hdr(b), 255]);
+    }
+    let mut image = DynamicImage::ImageRgba8(
+        RgbaImage::from_raw(width, height, rgba).context("HDR 像素缓冲区尺寸不符")?,
+    );
+    let mut downsampled_from = None;
+    if pixels > MAX_DECODED_PIXELS {
+        let (target_width, target_height) =
+            fit_pixel_budget(width, height, MAX_DECODED_PIXELS);
+        if (target_width, target_height) != (width, height) {
+            image = image.resize_exact(target_width, target_height, FilterType::Triangle);
+            downsampled_from = Some((width, height));
+        }
+    }
+    let mut rgba = image.into_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let (width, height) = rgba.dimensions();
+    Ok(RasterImage {
+        width,
+        height,
+        bgra: rgba.into_raw(),
+        downsampled_from,
+    })
+}
+
+fn tone_map_hdr(value: f32) -> u8 {
+    let linear = if value.is_finite() { value.max(0.0) } else { 0.0 };
+    let mapped = linear / (1.0 + linear);
+    let srgb = mapped.powf(1.0 / 2.2);
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Decodes JPEG directly to BGRA with zune-jpeg, optionally at a reduced IDCT
@@ -835,5 +906,88 @@ mod tests {
         assert!(!is_animation_candidate(&jpg));
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn cur_png_bytes(png: &[u8], width: u8, height: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&[width, height, 0, 0]);
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&5u16.to_le_bytes());
+        bytes.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(png);
+        bytes
+    }
+
+    #[test]
+    fn decodes_netpbm_ppm_to_bgra() {
+        let bytes = b"P3\n2 1\n255\n255 0 0 0 255 0\n";
+        let raster = decode_still_bytes(bytes).unwrap();
+        assert_eq!((raster.width, raster.height), (2, 1));
+        assert_eq!(&raster.bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&raster.bgra[4..8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_radiance_hdr_with_tone_mapping() {
+        let pixels = [image::Rgb([1.0f32, 0.0, 0.0])];
+        let mut bytes = Vec::new();
+        image::codecs::hdr::HdrEncoder::new(&mut bytes)
+            .encode(&pixels, 1, 1)
+            .unwrap();
+        assert_eq!(&bytes[0..10], b"#?RADIANCE");
+        let raster = decode_still_bytes(&bytes).unwrap();
+        assert_eq!((raster.width, raster.height), (1, 1));
+        assert!(raster.bgra[2] > 150, "red channel: {:?}", raster.bgra);
+        assert_eq!(raster.bgra[0], 0);
+        assert_eq!(raster.bgra[3], 255);
+        assert_eq!(tone_map_hdr(0.0), 0);
+        assert!(tone_map_hdr(1.0) > tone_map_hdr(0.25));
+        assert_eq!(tone_map_hdr(f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn decodes_cur_png_entry() {
+        let bytes = cur_png_bytes(&png_bytes([10, 20, 30, 255]), 2, 3);
+        let raster = decode_still_bytes(&bytes).unwrap();
+        assert_eq!((raster.width, raster.height), (2, 3));
+        assert_eq!(&raster.bgra[0..4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn decodes_cur_bitmap_entry_with_hotspot() {
+        let width = 8u32;
+        let height = 8u32;
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&(width as i32).to_le_bytes());
+        dib.extend_from_slice(&((height * 2) as i32).to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&(width * height * 4).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]);
+        for _ in 0..(width * height) {
+            dib.extend_from_slice(&[50, 100, 150, 255]);
+        }
+        for _ in 0..height {
+            dib.extend_from_slice(&[0u8; 4]);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&[width as u8, height as u8, 0, 0]);
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(&dib);
+        let raster = decode_still_bytes(&bytes).unwrap();
+        assert_eq!((raster.width, raster.height), (8, 8));
+        assert_eq!(&raster.bgra[0..4], &[50, 100, 150, 255]);
     }
 }

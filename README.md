@@ -8,7 +8,7 @@ Windows-first image viewer built with [GPUI](https://github.com/zed-industries/g
 cargo run --release -- path/to/image.jpg
 ```
 
-Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, TIFF, SVG, WebM (Windows Media Foundation).
+Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, CUR, TIFF, Netpbm (PBM/PGM/PPM), Radiance HDR, SVG, WebM (Windows Media Foundation).
 
 ## Shortcuts
 

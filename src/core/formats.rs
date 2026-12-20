@@ -1,7 +1,8 @@
 use std::path::Path;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "tif", "tiff", "svg", "webm",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "cur", "tif", "tiff", "svg", "webm",
+    "pbm", "pgm", "ppm", "pnm", "hdr",
 ];
 
 pub struct FormatInfo {
@@ -50,9 +51,24 @@ pub const FORMAT_CATEGORIES: &[FormatCategory] = &[
                 extensions: &["ico"],
             },
             FormatInfo {
+                id: "cur",
+                label: "CUR",
+                extensions: &["cur"],
+            },
+            FormatInfo {
                 id: "tiff",
                 label: "TIFF",
                 extensions: &["tif", "tiff"],
+            },
+            FormatInfo {
+                id: "netpbm",
+                label: "Netpbm",
+                extensions: &["pbm", "pgm", "ppm", "pnm"],
+            },
+            FormatInfo {
+                id: "hdr",
+                label: "HDR",
+                extensions: &["hdr"],
             },
         ],
     },
@@ -98,6 +114,10 @@ pub fn is_svg(path: &Path) -> bool {
 
 pub fn is_webm(path: &Path) -> bool {
     extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
+}
+
+pub fn is_cur(path: &Path) -> bool {
+    extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("cur"))
 }
 
 fn extension(path: &Path) -> Option<&str> {
