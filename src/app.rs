@@ -88,6 +88,7 @@ const BORDERLESS_MIN_HEIGHT: f32 = 120.0;
 const BORDERLESS_MIN_WINDOW_SIDE: f32 = 80.0;
 const BORDERLESS_MAX_WINDOW_PX: f32 = 8192.0;
 const BORDERLESS_NAV_HOT_ZONE: f32 = 72.0;
+const BORDERLESS_TOP_HOT_ZONE: f32 = 56.0;
 const BORDERLESS_NAV_TOP_GUARD: f32 = 56.0;
 const BORDERLESS_NAV_BOTTOM_GUARD: f32 = 16.0;
 const SVG_MIN_LONG_SIDE: u32 = 1024;
@@ -301,6 +302,7 @@ pub struct LumenApp {
     sticker_drag: Option<Point<Pixels>>,
     borderless_pinned: bool,
     borderless_hover_side: Option<BorderlessSide>,
+    borderless_hover_top: bool,
     sticker_pending_bounds: Option<Bounds<Pixels>>,
     sticker_resize_scheduled: bool,
     borderless_auto_suppressed: bool,
@@ -397,6 +399,7 @@ impl LumenApp {
             sticker_drag: None,
             borderless_pinned: false,
             borderless_hover_side: None,
+            borderless_hover_top: false,
             sticker_pending_bounds: None,
             sticker_resize_scheduled: false,
             borderless_auto_suppressed: false,
@@ -673,6 +676,7 @@ impl LumenApp {
         self.slider_drag = false;
         self.sticker_pending_bounds = None;
         self.borderless_hover_side = None;
+        self.borderless_hover_top = false;
         if borderless {
             self.preview = None;
             self.borderless_pinned = false;
@@ -3265,8 +3269,10 @@ impl LumenApp {
             } else {
                 None
             };
-            if side != self.borderless_hover_side {
+            let top = y <= BORDERLESS_TOP_HOT_ZONE;
+            if side != self.borderless_hover_side || top != self.borderless_hover_top {
                 self.borderless_hover_side = side;
+                self.borderless_hover_top = top;
                 cx.notify();
             }
             return;
@@ -4481,7 +4487,7 @@ impl Render for LumenApp {
             }
             root = root.child(viewer_area);
             if self.borderless {
-                if window.is_window_hovered() {
+                if window.is_window_hovered() && self.borderless_hover_top {
                     let name = self
                         .target
                         .as_ref()
@@ -4540,7 +4546,8 @@ impl Render for LumenApp {
                             .top(px(10.))
                             .left_0()
                             .right_0()
-                            .px(px(92.))
+                            .pl(px(92.))
+                            .pr(px(112.))
                             .flex()
                             .justify_center()
                             .child(label),
@@ -4577,6 +4584,28 @@ impl Render for LumenApp {
                                             } else {
                                                 palette().text_secondary
                                             })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("borderless-minimize")
+                                    .size(px(30.))
+                                    .rounded(px(4.))
+                                    .bg(control_bg)
+                                    .hover(|style| style.bg(control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .occlude()
+                                    .on_click(cx.listener(|_, _: &ClickEvent, window, _cx| {
+                                        window.minimize_window();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(ICON_MINIMIZE)
+                                            .size(px(14.))
+                                            .text_color(rgb(palette().text)),
                                     ),
                             )
                             .child(
