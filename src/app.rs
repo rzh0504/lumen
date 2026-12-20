@@ -147,6 +147,17 @@ struct DragState {
     start_pan: PointF,
 }
 
+struct ZoomAnimation {
+    from_scale: f32,
+    to_scale: f32,
+    from_pan: PointF,
+    to_pan: PointF,
+    target_zoom: ZoomMode,
+    start: Instant,
+    duration: Duration,
+    generation: u64,
+}
+
 #[derive(Default)]
 struct TileCache {
     entries: HashMap<(usize, u32, u32), (Arc<RenderImage>, u64)>,
@@ -248,6 +259,8 @@ pub struct LumenApp {
     zoom_input_error: bool,
     zoom_osd: Option<String>,
     zoom_osd_generation: u64,
+    zoom_animation: Option<ZoomAnimation>,
+    zoom_animation_generation: u64,
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
@@ -339,6 +352,8 @@ impl LumenApp {
             zoom_input_error: false,
             zoom_osd: None,
             zoom_osd_generation: 0,
+            zoom_animation: None,
+            zoom_animation_generation: 0,
             context_menu: None,
             rename_dialog: None,
             save_dialog: None,
@@ -644,6 +659,7 @@ impl LumenApp {
         self.menu_open = false;
         self.dismiss_zoom_menu(cx);
         self.zoom_osd = None;
+        self.cancel_zoom_animation();
         self.context_menu = None;
         self.filmstrip_visible = false;
         self.drag = None;
@@ -1050,6 +1066,7 @@ impl LumenApp {
         self.menu_open = false;
         self.close_zoom_menu(window, cx);
         self.zoom_osd = None;
+        self.cancel_zoom_animation();
         self.context_menu = None;
         self.font_list_open = false;
         self.drag = None;
@@ -1330,6 +1347,7 @@ impl LumenApp {
         self.target = Some(path.clone());
         self.notice = None;
         self.zoom_osd = None;
+        self.cancel_zoom_animation();
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         self.preview = None;
@@ -1668,6 +1686,7 @@ impl LumenApp {
                 DefaultZoom::Actual => ZoomMode::Fixed(1.0),
             };
             self.pan = PointF::default();
+            self.cancel_zoom_animation();
             self.drag = None;
             self.sticker_drag = None;
             self.notice = None;
@@ -2594,6 +2613,7 @@ impl LumenApp {
     }
 
     fn zoom_at_point(&mut self, factor: f32, cursor: Point<Pixels>, window: &Window) -> bool {
+        self.cancel_zoom_animation();
         let Some(image_size) = self.image_size() else {
             return false;
         };
@@ -2640,6 +2660,7 @@ impl LumenApp {
     }
 
     fn set_zoom_scale(&mut self, target: f32, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_zoom_animation();
         let Some(image_size) = self.image_size() else {
             return;
         };
@@ -2752,7 +2773,7 @@ impl LumenApp {
             Ok(percent) if percent.is_finite() && percent > 0.0 => {
                 let scale = (percent / 100.0).clamp(view::MIN_SCALE, view::MAX_SCALE);
                 self.close_zoom_menu(window, cx);
-                self.set_zoom_scale(scale, window, cx);
+                self.animate_zoom_to(ZoomMode::Fixed(scale), window, cx);
             }
             _ => {
                 self.zoom_input_error = true;
@@ -2795,23 +2816,143 @@ impl LumenApp {
         cx.notify();
     }
 
+    fn cancel_zoom_animation(&mut self) {
+        if self.zoom_animation.take().is_some() {
+            self.zoom_animation_generation += 1;
+        }
+    }
+
+    fn animate_zoom_to(&mut self, target: ZoomMode, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_zoom_animation();
+        let Some(image_size) = self.image_size() else {
+            return;
+        };
+        let viewport = self.viewer_size(window);
+        let pixel_scale = window.scale_factor();
+        let allow_upscale = self.fit_allow_upscale();
+        let current_state = self.view_state();
+        let target_state = match target {
+            ZoomMode::Fit => ViewState {
+                zoom: ZoomMode::Fit,
+                pan: PointF::default(),
+            },
+            ZoomMode::Fixed(scale) => {
+                let current = view::effective_scale(
+                    current_state,
+                    viewport,
+                    image_size,
+                    pixel_scale,
+                    allow_upscale,
+                );
+                if current <= 0.0 {
+                    return;
+                }
+                view::zoom_at(
+                    current_state,
+                    viewport,
+                    image_size,
+                    pixel_scale,
+                    allow_upscale,
+                    PointF::default(),
+                    scale / current,
+                )
+            }
+        };
+        self.drag = None;
+        let from = view::resolve(current_state, viewport, image_size, pixel_scale, allow_upscale);
+        let to = view::resolve(
+            target_state,
+            viewport,
+            image_size,
+            pixel_scale,
+            allow_upscale,
+        );
+        let settled = (from.scale - to.scale).abs() <= f32::EPSILON
+            && (from.pan.x - to.pan.x).abs() <= 0.01
+            && (from.pan.y - to.pan.y).abs() <= 0.01;
+        if self.borderless || settled || cx.reduce_motion() {
+            self.zoom = target_state.zoom;
+            self.pan = target_state.pan;
+            self.show_zoom_osd_text(
+                format!("{}%", (to.scale * 100.0).round().max(1.0) as i32),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.zoom_animation_generation += 1;
+        let generation = self.zoom_animation_generation;
+        self.zoom_animation = Some(ZoomAnimation {
+            from_scale: from.scale,
+            to_scale: to.scale,
+            from_pan: from.pan,
+            to_pan: to.pan,
+            target_zoom: target_state.zoom,
+            start: Instant::now(),
+            duration: Duration::from_millis(180),
+            generation,
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| this.step_zoom_animation(generation, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn step_zoom_animation(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        let Some(anim) = self.zoom_animation.as_ref() else {
+            return false;
+        };
+        if anim.generation != generation {
+            return false;
+        }
+        let duration = anim.duration.as_secs_f32().max(f32::EPSILON);
+        let progress = (anim.start.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
+        if progress >= 1.0 {
+            let target_zoom = anim.target_zoom;
+            let to_pan = anim.to_pan;
+            let to_scale = anim.to_scale;
+            self.zoom_animation = None;
+            self.zoom = target_zoom;
+            self.pan = to_pan;
+            self.show_zoom_osd_text(
+                format!("{}%", (to_scale * 100.0).round().max(1.0) as i32),
+                cx,
+            );
+            cx.notify();
+            return false;
+        }
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let scale = anim.from_scale + (anim.to_scale - anim.from_scale) * eased;
+        let pan = PointF {
+            x: anim.from_pan.x + (anim.to_pan.x - anim.from_pan.x) * eased,
+            y: anim.from_pan.y + (anim.to_pan.y - anim.from_pan.y) * eased,
+        };
+        self.zoom = ZoomMode::Fixed(scale);
+        self.pan = pan;
+        cx.notify();
+        true
+    }
+
     fn fit_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.displayed.is_some() {
-            self.zoom = ZoomMode::Fit;
-            self.pan = PointF::default();
-            self.drag = None;
-            self.show_zoom_osd(window, cx);
-            cx.notify();
+            self.animate_zoom_to(ZoomMode::Fit, window, cx);
         }
     }
 
     fn actual_view(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.displayed.is_some() {
-            self.zoom = ZoomMode::Fixed(1.0);
-            self.pan = PointF::default();
-            self.drag = None;
-            self.show_zoom_osd(window, cx);
-            cx.notify();
+            self.animate_zoom_to(ZoomMode::Fixed(1.0), window, cx);
         }
     }
 
@@ -2888,16 +3029,14 @@ impl LumenApp {
             return;
         }
         if event.click_count >= 2 {
-            self.zoom = match self.zoom {
+            let target = match self.zoom {
                 ZoomMode::Fit => ZoomMode::Fixed(1.0),
                 ZoomMode::Fixed(_) => ZoomMode::Fit,
             };
-            self.pan = PointF::default();
-            self.drag = None;
-            self.show_zoom_osd(window, cx);
-            cx.notify();
+            self.animate_zoom_to(target, window, cx);
             return;
         }
+        self.cancel_zoom_animation();
         let Some(image_size) = self.image_size() else {
             return;
         };
@@ -4075,7 +4214,7 @@ impl LumenApp {
                         this.close_zoom_menu(window, cx);
                         match target {
                             None => this.fit_view(window, cx),
-                            Some(scale) => this.set_zoom_scale(scale, window, cx),
+                            Some(scale) => this.animate_zoom_to(ZoomMode::Fixed(scale), window, cx),
                         }
                     }))
                     .child(label),
