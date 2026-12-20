@@ -45,7 +45,8 @@ actions!(
         ZoomFit,
         ZoomActual,
         CopyImage,
-        SaveImageAs
+        SaveImageAs,
+        DeleteImage
     ]
 );
 
@@ -80,7 +81,7 @@ const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const ZOOM_MENU_RIGHT: f32 = 204.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
-const CONTEXT_MENU_HEIGHT: f32 = 167.0;
+const CONTEXT_MENU_HEIGHT: f32 = 206.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -2295,6 +2296,13 @@ impl LumenApp {
         self.save_current_as(cx);
     }
 
+    fn on_delete_image(&mut self, _: &DeleteImage, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            return;
+        }
+        self.delete_current_image(cx);
+    }
+
     fn copy_current_image(&mut self, cx: &mut Context<Self>) {
         let Some(displayed) = self.displayed.as_ref() else {
             return;
@@ -2380,6 +2388,71 @@ impl LumenApp {
             return;
         };
         cx.reveal_path(&path);
+    }
+
+    fn delete_current_image(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        self.menu_open = false;
+        self.zoom_menu_open = false;
+        self.context_menu = None;
+        if let Err(err) = crate::platform::recycle_path(&path) {
+            let message = format!("删除 {} 失败：{err:#}", display_name(&path));
+            self.set_error_notice(message, cx);
+            return;
+        }
+        let removed = self.entries.iter().position(|entry| entry == &path);
+        if let Some(entry) = self.cache.remove(&path) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+            if self
+                .displayed
+                .as_ref()
+                .map(|displayed| displayed.path.as_path())
+                != Some(path.as_path())
+            {
+                cx.drop_image(entry.image, None);
+            }
+        }
+        self.thumbs.remove(&path);
+        self.thumb_failed.remove(&path);
+        self.preload_skipped.remove(&path);
+        self.in_flight.remove(&path);
+        let Some(index) = removed else {
+            self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);
+            return;
+        };
+        self.entries.remove(index);
+        if self.entries.is_empty() {
+            self.displayed = None;
+            self.target = None;
+            self.preview = None;
+            self.dir = None;
+            self.index = 0;
+            self.filmstrip_visible = false;
+            self.drag = None;
+            self.sticker_drag = None;
+            self.tile_cache.borrow_mut().entries.clear();
+            self.reset_thumbs();
+            for (_, entry) in self.cache.drain() {
+                cx.drop_image(entry.image, None);
+            }
+            self.cache_bytes = 0;
+            self.anim_frame = 0;
+            self.anim_generation += 1;
+            self.anim_running = false;
+            self.sync_animation(cx);
+            self.set_info_notice(
+                format!("已删除 {}，文件夹已没有图片", display_name(&path)),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let next = index.min(self.entries.len() - 1);
+        self.show_index(next, cx);
+        self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);
+        cx.notify();
     }
 
     fn set_current_wallpaper(&mut self, cx: &mut Context<Self>) {
@@ -3854,6 +3927,17 @@ impl LumenApp {
                     this.close_context_menu(cx);
                     this.set_current_wallpaper(cx);
                 }),
+            ))
+            .child(horizontal_divider())
+            .child(menu_item(
+                "ctx-delete",
+                ICON_TRASH,
+                "删除到回收站",
+                "Delete",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.close_context_menu(cx);
+                    this.delete_current_image(cx);
+                }),
             ));
         div()
             .absolute()
@@ -3899,6 +3983,7 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_zoom_actual))
             .on_action(cx.listener(Self::on_copy_image))
             .on_action(cx.listener(Self::on_save_image_as))
+            .on_action(cx.listener(Self::on_delete_image))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()

@@ -61,6 +61,7 @@ fn main() {
                 KeyBinding::new("-", app::ZoomOut, None),
                 KeyBinding::new("ctrl-c", app::CopyImage, None),
                 KeyBinding::new("ctrl-shift-s", app::SaveImageAs, None),
+                KeyBinding::new("delete", app::DeleteImage, None),
             ]);
             let bounds = match stored_bounds {
                 Some(bounds) => Bounds {

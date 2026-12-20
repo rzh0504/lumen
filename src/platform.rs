@@ -95,3 +95,41 @@ pub fn set_wallpaper(path: &Path) -> Result<()> {
 pub fn set_wallpaper(_path: &Path) -> Result<()> {
     anyhow::bail!("仅支持 Windows")
 }
+
+#[cfg(windows)]
+pub fn recycle_path(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
+
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if from.contains(&0) {
+        anyhow::bail!("路径包含非法字符");
+    }
+    from.push(0);
+    from.push(0);
+    let flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: flags as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        anyhow::bail!("系统返回错误码 {code}");
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        anyhow::bail!("操作已取消");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn recycle_path(_path: &Path) -> Result<()> {
+    anyhow::bail!("仅支持 Windows")
+}
