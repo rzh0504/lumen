@@ -223,12 +223,11 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
 
 /// Reads only the image header to estimate dimensions without decoding pixels.
 pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
-    if let Some(dimensions) = image::ImageReader::open(path)
+    if let Ok(dimensions) = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
         .into_dimensions()
-        .ok()
     {
         return Some(dimensions);
     }
@@ -394,7 +393,7 @@ fn decode_still_with_format_fit(
 
 /// Decodes Radiance HDR and tone maps linear floats into 8-bit BGRA for display.
 fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
-    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Hdr)
+    let decoder = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Hdr)
         .into_decoder()
         .context("创建 HDR 解码器失败")?;
     let (source_width, source_height) = decoder.dimensions();
