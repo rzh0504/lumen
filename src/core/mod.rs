@@ -1,4 +1,5 @@
 pub mod decode;
+pub mod encode;
 pub mod fileops;
 pub mod formats;
 pub mod resample;

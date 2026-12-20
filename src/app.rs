@@ -1,4 +1,5 @@
 mod dialogs;
+mod save_dialog;
 mod settings_page;
 mod text_input;
 
@@ -245,6 +246,7 @@ pub struct LumenApp {
     zoom_menu_open: bool,
     context_menu: Option<Point<Pixels>>,
     rename_dialog: Option<dialogs::RenameDialog>,
+    save_dialog: Option<save_dialog::SaveDialog>,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
     index: usize,
@@ -331,6 +333,7 @@ impl LumenApp {
             zoom_menu_open: false,
             context_menu: None,
             rename_dialog: None,
+            save_dialog: None,
             entries: Vec::new(),
             dir: None,
             index: 0,
@@ -448,6 +451,7 @@ impl LumenApp {
                 let updated = this.update_in(cx, |this, window, cx| {
                     window.activate_window();
                     this.cancel_rename_dialog(window, cx);
+                    this.cancel_save_dialog(window, cx);
                     for batch in batches {
                         if let Some(path) = batch.into_iter().next() {
                             this.open_any_path(path, cx);
@@ -573,21 +577,21 @@ impl LumenApp {
     }
 
     fn on_open_file(&mut self, _: &OpenFile, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() {
+        if self.modal_open() {
             return;
         }
         self.pick_file(cx);
     }
 
     fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() {
+        if self.modal_open() {
             return;
         }
         self.pick_folder(cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() {
+        if self.modal_open() {
             return;
         }
         if self.settings_open {
@@ -600,6 +604,8 @@ impl LumenApp {
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.rename_dialog.is_some() {
             self.cancel_rename_dialog(window, cx);
+        } else if self.save_dialog.is_some() {
+            self.cancel_save_dialog(window, cx);
         } else if self.context_menu.is_some() {
             self.close_context_menu(cx);
         } else if self.menu_open || self.zoom_menu_open {
@@ -950,7 +956,7 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings_open && self.rename_dialog.is_none() {
+        if !self.settings_open && !self.modal_open() {
             self.toggle_borderless(window, cx);
         }
     }
@@ -1019,7 +1025,7 @@ impl LumenApp {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.borderless || self.borderless_pending || self.rename_dialog.is_some() {
+        if self.borderless || self.borderless_pending || self.modal_open() {
             return;
         }
         window.toggle_fullscreen();
@@ -1176,7 +1182,7 @@ impl LumenApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.rename_dialog.is_some() {
+        if self.modal_open() {
             return;
         }
         let Some(path) = paths.paths().first().cloned() else {
@@ -1350,25 +1356,25 @@ impl LumenApp {
     }
 
     fn on_prev_image(&mut self, _: &PrevImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() {
+        if !self.settings_open && !self.modal_open() {
             self.step(-1, cx);
         }
     }
 
     fn on_next_image(&mut self, _: &NextImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() {
+        if !self.settings_open && !self.modal_open() {
             self.step(1, cx);
         }
     }
 
     fn on_first_image(&mut self, _: &FirstImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() && !self.entries.is_empty() {
+        if !self.settings_open && !self.modal_open() && !self.entries.is_empty() {
             self.show_index(0, cx);
         }
     }
 
     fn on_last_image(&mut self, _: &LastImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() && !self.entries.is_empty() {
+        if !self.settings_open && !self.modal_open() && !self.entries.is_empty() {
             self.show_index(self.entries.len() - 1, cx);
         }
     }
@@ -2294,13 +2300,17 @@ impl LumenApp {
             .or_else(|| self.displayed.as_ref().map(|displayed| displayed.path.as_path()))
     }
 
+    fn modal_open(&self) -> bool {
+        self.rename_dialog.is_some() || self.save_dialog.is_some()
+    }
+
     fn on_viewer_right_click(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open || self.borderless || self.current_path().is_none() {
+        if self.settings_open || self.borderless || self.modal_open() || self.current_path().is_none() {
             return;
         }
         self.menu_open = false;
@@ -2337,28 +2347,28 @@ impl LumenApp {
     }
 
     fn on_copy_image(&mut self, _: &CopyImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.rename_dialog.is_some() {
+        if self.settings_open || self.modal_open() {
             return;
         }
         self.copy_current_image(cx);
     }
 
-    fn on_save_image_as(&mut self, _: &SaveImageAs, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.rename_dialog.is_some() {
+    fn on_save_image_as(&mut self, _: &SaveImageAs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open || self.modal_open() {
             return;
         }
-        self.save_current_as(cx);
+        self.open_save_dialog(window, cx);
     }
 
     fn on_delete_image(&mut self, _: &DeleteImage, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.rename_dialog.is_some() {
+        if self.settings_open || self.modal_open() {
             return;
         }
         self.delete_current_image(cx);
     }
 
     fn on_rename_image(&mut self, _: &RenameImage, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
+        if self.settings_open || self.modal_open() {
             return;
         }
         self.open_rename_dialog(window, cx);
@@ -2372,6 +2382,8 @@ impl LumenApp {
     ) {
         if self.rename_dialog.is_some() {
             self.confirm_rename_dialog(window, cx);
+        } else if self.save_dialog.is_some() {
+            self.confirm_save_dialog(cx);
         }
     }
 
@@ -2411,48 +2423,6 @@ impl LumenApp {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
         self.set_info_notice("已复制文件路径".into(), cx);
-    }
-
-    fn save_current_as(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.current_path().map(Path::to_path_buf) else {
-            return;
-        };
-        let dir = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let name = display_name(&path);
-        let receiver = cx.prompt_for_new_path(&dir, Some(name.as_str()));
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(dest))) => {
-                let dest = fileops::save_destination(&path, &dest);
-                if dest == path {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_error_notice("另存为路径与当前文件相同".into(), cx);
-                    });
-                    return;
-                }
-                let source = path.clone();
-                let target = dest.clone();
-                let copy = cx.background_executor().spawn(async move {
-                    std::fs::copy(&source, &target)
-                        .map(|_| ())
-                        .map_err(|err| anyhow!("写入 {} 失败：{err}", target.display()))
-                });
-                let result = copy.await;
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(()) => this.set_info_notice(format!("已另存为 {}", display_name(&dest)), cx),
-                    Err(err) => this.set_error_notice(format!("另存为失败：{err:#}"), cx),
-                });
-            }
-            Ok(Ok(None)) | Err(_) => {}
-            Ok(Err(err)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_error_notice(format!("另存为对话框失败：{err}"), cx);
-                });
-            }
-        })
-        .detach();
     }
 
     fn reveal_current_in_explorer(&mut self, cx: &mut Context<Self>) {
@@ -2712,19 +2682,19 @@ impl LumenApp {
     }
 
     fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() {
+        if !self.settings_open && !self.modal_open() {
             self.zoom_in_step(window, cx);
         }
     }
 
     fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && self.rename_dialog.is_none() {
+        if !self.settings_open && !self.modal_open() {
             self.zoom_out_step(window, cx);
         }
     }
 
     fn on_zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.rename_dialog.is_some() {
+        if self.settings_open || self.modal_open() {
             return;
         }
         if self.borderless {
@@ -2737,7 +2707,7 @@ impl LumenApp {
     }
 
     fn on_zoom_actual(&mut self, _: &ZoomActual, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || self.rename_dialog.is_some() {
+        if self.settings_open || self.modal_open() {
             return;
         }
         if self.borderless {
@@ -2926,6 +2896,9 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_save_dialog_quality(event, cx) {
+            return;
+        }
         if self.slider_drag {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.slider_drag = false;
@@ -2985,6 +2958,7 @@ impl LumenApp {
         _cx: &mut Context<Self>,
     ) {
         self.slider_drag = false;
+        self.end_save_dialog_quality_drag();
     }
 
     fn update_slider_zoom(&mut self, pointer_x: f32, window: &Window, cx: &mut Context<Self>) {
@@ -3974,9 +3948,9 @@ impl LumenApp {
                 ICON_FILE,
                 "另存为…",
                 "Ctrl+Shift+S",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.close_context_menu(cx);
-                    this.save_current_as(cx);
+                    this.open_save_dialog(window, cx);
                 }),
             ))
             .child(horizontal_divider())
@@ -4266,6 +4240,9 @@ impl Render for LumenApp {
 
         if self.rename_dialog.is_some() {
             root = root.child(dialogs::render(self, cx));
+        }
+        if self.save_dialog.is_some() {
+            root = root.child(save_dialog::render(self, cx));
         }
 
         if let Some(notice) = &self.notice {

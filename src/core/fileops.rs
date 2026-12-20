@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -52,21 +52,6 @@ pub fn clipboard_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
         .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
         .context("PNG 编码失败")?;
     Ok(out)
-}
-
-/// Save As keeps the source format: fixes up missing or mismatched extensions.
-pub fn save_destination(source: &Path, dest: &Path) -> PathBuf {
-    match source.extension() {
-        Some(ext) if !ext.is_empty() => {
-            let same = dest.extension().is_some_and(|current| current.eq_ignore_ascii_case(ext));
-            if same {
-                dest.to_path_buf()
-            } else {
-                dest.with_extension(ext)
-            }
-        }
-        _ => dest.to_path_buf(),
-    }
 }
 
 /// Flattens BGRA over black and encodes a BMP for SPI_SETDESKWALLPAPER.
@@ -169,23 +154,6 @@ mod tests {
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
         assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
-    }
-
-    #[test]
-    fn save_destination_keeps_source_extension() {
-        let src = Path::new("C:/pics/a.JPG");
-        assert_eq!(
-            save_destination(src, Path::new("C:/out/copy.jpg")),
-            PathBuf::from("C:/out/copy.jpg")
-        );
-        assert_eq!(
-            save_destination(src, Path::new("C:/out/copy")),
-            PathBuf::from("C:/out/copy.JPG")
-        );
-        assert_eq!(
-            save_destination(src, Path::new("C:/out/copy.png")),
-            PathBuf::from("C:/out/copy.JPG")
-        );
     }
 
     #[test]

@@ -278,7 +278,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
         .into_any_element()
 }
 
-fn dialog_button(
+pub(super) fn dialog_button(
     id: &'static str,
     label: &'static str,
     primary: bool,

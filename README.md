@@ -25,7 +25,7 @@ Supported formats: JPEG, PNG, WebP, GIF, APNG, BMP, ICO, TIFF, SVG, WebM (Window
 | `F11` | Toggle fullscreen |
 | `F10` | Toggle borderless pin mode (`Esc` exits, drag moves the pinned image) |
 | `Ctrl+C` | Copy the current image to the clipboard |
-| `Ctrl+Shift+S` | Save a copy of the current image |
+| `Ctrl+Shift+S` | Save As with format conversion, quality and estimated size |
 | `F2` | Rename the current image |
 | `Delete` | Move the current image to the Recycle Bin and show the next image |
 | Right click | Image menu: copy image / copy path / save as / reveal in Explorer / set as wallpaper / rename / delete |
