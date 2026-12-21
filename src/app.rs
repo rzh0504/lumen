@@ -728,6 +728,7 @@ impl LumenApp {
         self.zoom_osd = None;
         self.cancel_zoom_animation();
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.filmstrip_visible = false;
         self.drag = None;
         self.sticker_drag = None;
@@ -1136,6 +1137,7 @@ impl LumenApp {
         self.zoom_osd = None;
         self.cancel_zoom_animation();
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
@@ -1429,6 +1431,7 @@ impl LumenApp {
         self.cancel_zoom_animation();
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.clear_preview(cx);
         self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
@@ -3602,6 +3605,7 @@ impl LumenApp {
                     this.menu_open = !this.menu_open;
                     this.dismiss_zoom_menu(cx);
                     this.context_menu = None;
+                    this.context_edit_submenu = false;
                     cx.notify();
                 }),
             ))

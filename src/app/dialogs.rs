@@ -22,7 +22,7 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<LumenApp>,
     ) {
-        if self.settings_open || self.borderless {
+        if self.settings_open || self.borderless || self.modal_open() {
             return;
         }
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
@@ -39,6 +39,7 @@ impl LumenApp {
         self.zoom_input = None;
         self.zoom_input_error = false;
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.rename_dialog = Some(RenameDialog {
             path,
             input,

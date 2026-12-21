@@ -129,6 +129,7 @@ impl LumenApp {
         self.zoom_input = None;
         self.zoom_input_error = false;
         self.context_menu = None;
+        self.context_edit_submenu = false;
         self.save_dialog = Some(SaveDialog {
             source: path,
             edited,
