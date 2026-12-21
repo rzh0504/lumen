@@ -498,23 +498,14 @@ impl LumenApp {
     ) {
         let receiver = server.into_receiver();
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-                let batches: Vec<Vec<PathBuf>> = receiver.try_iter().collect();
-                if batches.is_empty() {
-                    continue;
-                }
+            while let Ok(batch) = receiver.recv().await {
                 let updated = this.update_in(cx, |this, window, cx| {
                     window.activate_window();
                     this.cancel_editor(window, cx);
                     this.cancel_rename_dialog(window, cx);
                     this.cancel_save_dialog(window, cx);
-                    for batch in batches {
-                        if let Some(path) = batch.into_iter().next() {
-                            this.open_any_path(path, cx);
-                        }
+                    if let Some(path) = batch.into_iter().next() {
+                        this.open_any_path(path, cx);
                     }
                 });
                 if updated.is_err() {
