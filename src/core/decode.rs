@@ -240,15 +240,29 @@ pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     None
 }
 
+fn animation_frame_within_limit(width: u32, height: u32) -> bool {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    pixels > 0
+        && pixels <= NON_JPEG_HARD_LIMIT
+        && pixels
+            .checked_mul(4)
+            .is_some_and(|bytes| bytes <= MAX_ANIMATION_BYTES as u64)
+}
+
 fn decode_animation(bytes: &[u8], format: ImageFormat) -> Result<Option<Animation>> {
     match format {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes)).context("创建 GIF 解码器失败")?;
+            let (width, height) = decoder.dimensions();
+            if !animation_frame_within_limit(width, height) {
+                return Ok(None);
+            }
             collect_animation(decoder.into_frames())
         }
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(Cursor::new(bytes)).context("创建 WebP 解码器失败")?;
-            if decoder.has_animation() {
+            let (width, height) = decoder.dimensions();
+            if decoder.has_animation() && animation_frame_within_limit(width, height) {
                 collect_animation(decoder.into_frames())
             } else {
                 Ok(None)
@@ -256,7 +270,10 @@ fn decode_animation(bytes: &[u8], format: ImageFormat) -> Result<Option<Animatio
         }
         ImageFormat::Png => {
             let decoder = PngDecoder::new(Cursor::new(bytes)).context("创建 PNG 解码器失败")?;
-            if decoder.is_apng().context("读取 APNG 信息失败")? {
+            let (width, height) = decoder.dimensions();
+            if decoder.is_apng().context("读取 APNG 信息失败")?
+                && animation_frame_within_limit(width, height)
+            {
                 let apng = decoder.apng().context("创建 APNG 解码器失败")?;
                 collect_animation(apng.into_frames())
             } else {
@@ -277,7 +294,12 @@ fn collect_animation(frames: Frames<'_>) -> Result<Option<Animation>> {
         let delay = frame.delay();
         let buffer = frame.into_buffer();
         let (width, height) = buffer.dimensions();
-        let frame_bytes = width as usize * height as usize * 4;
+        let Some(frame_bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return Ok(None);
+        };
         if collected.len() >= MAX_ANIMATION_FRAMES
             || total_bytes.saturating_add(frame_bytes) > MAX_ANIMATION_BYTES
         {
@@ -330,24 +352,36 @@ fn decode_still_with_format_fit(
     match format {
         ImageFormat::Gif => {
             let decoder = GifDecoder::new(Cursor::new(bytes))?;
+            let (width, height) = decoder.dimensions();
+            if (width as u64).saturating_mul(height as u64) > NON_JPEG_HARD_LIMIT {
+                bail!("图片尺寸过大（{width}×{height}）");
+            }
             if let Some(frame) = decoder.into_frames().next() {
                 return frame_to_raster(frame.context("解码 GIF 帧失败")?);
             }
         }
         ImageFormat::WebP => {
             let decoder = WebPDecoder::new(Cursor::new(bytes))?;
-            if decoder.has_animation()
-                && let Some(frame) = decoder.into_frames().next()
-            {
-                return frame_to_raster(frame.context("解码 WebP 帧失败")?);
+            if decoder.has_animation() {
+                let (width, height) = decoder.dimensions();
+                if (width as u64).saturating_mul(height as u64) > NON_JPEG_HARD_LIMIT {
+                    bail!("图片尺寸过大（{width}×{height}）");
+                }
+                if let Some(frame) = decoder.into_frames().next() {
+                    return frame_to_raster(frame.context("解码 WebP 帧失败")?);
+                }
             }
         }
         ImageFormat::Png => {
             let decoder = PngDecoder::new(Cursor::new(bytes))?;
-            if decoder.is_apng()?
-                && let Some(frame) = decoder.apng()?.into_frames().next()
-            {
-                return frame_to_raster(frame.context("解码 APNG 帧失败")?);
+            if decoder.is_apng()? {
+                let (width, height) = decoder.dimensions();
+                if (width as u64).saturating_mul(height as u64) > NON_JPEG_HARD_LIMIT {
+                    bail!("图片尺寸过大（{width}×{height}）");
+                }
+                if let Some(frame) = decoder.apng()?.into_frames().next() {
+                    return frame_to_raster(frame.context("解码 APNG 帧失败")?);
+                }
             }
         }
         _ => {}
@@ -557,6 +591,9 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
         let (width, height) = decoder
             .scaled_dimensions(scale)
             .context("无法计算 JPEG 缩放尺寸")?;
+        if (width as u64).saturating_mul(height as u64) > NON_JPEG_HARD_LIMIT {
+            bail!("图片尺寸过大（{oriented_width}×{oriented_height}）");
+        }
         let buffer_len = decoder
             .scaled_output_buffer_size(scale)
             .context("无法计算 JPEG 输出缓冲区")?;
@@ -566,6 +603,9 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
             .map_err(|err| anyhow!("JPEG 降采样解码失败：{err:?}"))?;
         (width as u32, height as u32, buffer)
     } else {
+        if (source_width as u64).saturating_mul(source_height as u64) > NON_JPEG_HARD_LIMIT {
+            bail!("图片尺寸过大（{oriented_width}×{oriented_height}）");
+        }
         let buffer_len = decoder
             .output_buffer_size()
             .context("无法计算 JPEG 输出缓冲区")?;
