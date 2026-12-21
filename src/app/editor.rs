@@ -139,15 +139,12 @@ impl Editor {
         }
     }
 
-    fn push_history(&mut self, cx: &mut Context<LumenApp>) -> bool {
+    fn push_history(&mut self, cx: &mut Context<LumenApp>) {
         let size = self.width as usize * self.height as usize * 4;
-        if size > HISTORY_BYTE_BUDGET / 2 {
-            return false;
-        }
         let snapshot = self.preview.clone();
         while !self.history.is_empty()
             && (self.history.len() >= HISTORY_MAX_STEPS
-                || self.history_bytes + size > HISTORY_BYTE_BUDGET)
+                || self.history_bytes.saturating_add(size) > HISTORY_BYTE_BUDGET)
         {
             let (_, _, old) = self.history.remove(0);
             let old_size = old.size(0);
@@ -156,19 +153,11 @@ impl Editor {
             );
             self.drop_transient_image(old, cx);
         }
-        self.history_bytes += size;
+        self.history_bytes = self.history_bytes.saturating_add(size);
         self.history.push((self.width, self.height, snapshot));
-        true
     }
 
-    fn set_image(
-        &mut self,
-        width: u32,
-        height: u32,
-        bgra: Vec<u8>,
-        saved_in_history: bool,
-        cx: &mut Context<LumenApp>,
-    ) -> bool {
+    fn set_image(&mut self, width: u32, height: u32, bgra: Vec<u8>) -> bool {
         match raster_to_render_image(RasterImage {
             width,
             height,
@@ -176,10 +165,7 @@ impl Editor {
             downsampled_from: None,
         }) {
             Ok(preview) => {
-                let previous = std::mem::replace(&mut self.preview, preview);
-                if !saved_in_history {
-                    self.drop_transient_image(previous, cx);
-                }
+                self.preview = preview;
                 self.width = width;
                 self.height = height;
                 self.drag = None;
@@ -206,9 +192,9 @@ impl Editor {
         };
         match result {
             Ok((width, height, bgra)) => {
-                let saved = self.push_history(cx);
+                self.push_history(cx);
                 self.error = None;
-                if !self.set_image(width, height, bgra, saved, cx) && saved {
+                if !self.set_image(width, height, bgra) {
                     self.pop_history_without_drop();
                 }
             }
@@ -227,9 +213,9 @@ impl Editor {
         let mut buf = bytes.to_vec();
         let (width, height) = (self.width, self.height);
         draw(&mut buf, width, height);
-        let saved = self.push_history(cx);
+        self.push_history(cx);
         self.error = None;
-        if !self.set_image(width, height, buf, saved, cx) && saved {
+        if !self.set_image(width, height, buf) {
             self.pop_history_without_drop();
         }
     }
