@@ -1318,8 +1318,14 @@ impl LumenApp {
             return;
         };
         self.settings_open = false;
-        if self.dir.as_deref() == Some(dir.as_path())
-            && let Some(index) = self.entries.iter().position(|entry| entry == &path)
+        if self
+            .dir
+            .as_deref()
+            .is_some_and(|current| paths_match(current, &dir))
+            && let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| paths_match(entry, &path))
         {
             self.show_index(index, cx);
             return;
@@ -1342,7 +1348,7 @@ impl LumenApp {
                 }
                 match result {
                     Ok(entries) => {
-                        let found = entries.iter().position(|entry| entry == &path);
+                        let found = entries.iter().position(|entry| paths_match(entry, &path));
                         this.entries = entries;
                         this.dir = Some(dir);
                         this.reset_thumbs(cx);
@@ -5894,6 +5900,14 @@ fn raster_to_render_image(raster: RasterImage) -> Result<Arc<RenderImage>> {
         .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
     let frame = image::Frame::new(buffer);
     Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        fileops::same_path_ignore_case(a, b)
+    } else {
+        a == b
+    }
 }
 
 fn display_name(path: &Path) -> String {
