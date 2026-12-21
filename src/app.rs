@@ -565,6 +565,19 @@ impl LumenApp {
         }
     }
 
+    fn leave_borderless_if_empty(&mut self, cx: &mut Context<Self>) {
+        if self.borderless && self.displayed.is_none() {
+            let handle = self.window_handle;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |this, window, cx| {
+                    if this.borderless && this.displayed.is_none() {
+                        this.set_borderless(false, window, cx);
+                    }
+                });
+            });
+        }
+    }
+
     fn restore_target_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
         self.target = self
             .displayed
@@ -572,6 +585,7 @@ impl LumenApp {
             .map(|displayed| displayed.path.clone());
         self.clear_preview(cx);
         self.sync_animation(cx);
+        self.leave_borderless_if_empty(cx);
         self.set_error_notice(message, cx);
     }
 
@@ -1675,6 +1689,7 @@ impl LumenApp {
                         self.target = Some(displayed_path);
                     } else {
                         self.target = None;
+                        self.leave_borderless_if_empty(cx);
                     }
                     self.set_error_notice(message, cx);
                 }
@@ -2586,11 +2601,11 @@ impl LumenApp {
         self.open_save_dialog(window, cx);
     }
 
-    fn on_delete_image(&mut self, _: &DeleteImage, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_delete_image(&mut self, _: &DeleteImage, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open || self.modal_open() {
             return;
         }
-        self.delete_current_image(cx);
+        self.delete_current_image(window, cx);
     }
 
     fn on_rename_image(&mut self, _: &RenameImage, window: &mut Window, cx: &mut Context<Self>) {
@@ -2667,13 +2682,14 @@ impl LumenApp {
         cx.reveal_path(&path);
     }
 
-    fn delete_current_image(&mut self, cx: &mut Context<Self>) {
+    fn delete_current_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
         self.menu_open = false;
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
+        self.context_edit_submenu = false;
         if let Err(err) = crate::platform::recycle_path(&path) {
             let message = format!("删除 {} 失败：{err:#}", display_name(&path));
             self.set_error_notice(message, cx);
@@ -2732,6 +2748,9 @@ impl LumenApp {
             self.anim_generation += 1;
             self.anim_running = false;
             self.sync_animation(cx);
+            if self.borderless {
+                self.set_borderless(false, window, cx);
+            }
             self.set_info_notice(
                 format!("已删除 {}，文件夹已没有图片", display_name(&path)),
                 cx,
@@ -4738,9 +4757,9 @@ impl LumenApp {
                     ICON_TRASH,
                     "删除到回收站",
                     "Delete",
-                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_context_menu(cx);
-                        this.delete_current_image(cx);
+                        this.delete_current_image(window, cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
@@ -4837,7 +4856,10 @@ impl Render for LumenApp {
                 root = root.child(editor::render_text_overlay(self, cx));
             }
             if self.borderless {
-                if window.is_window_hovered() && self.borderless_hover_top {
+                if self.displayed.is_some()
+                    && window.is_window_hovered()
+                    && self.borderless_hover_top
+                {
                     let name = self
                         .target
                         .as_ref()
@@ -4986,7 +5008,7 @@ impl Render for LumenApp {
                             ),
                     );
                 }
-                if window.is_window_hovered() {
+                if self.displayed.is_some() && window.is_window_hovered() {
                     let has_multiple = self.entries.len() > 1;
                     let show_prev = has_multiple
                         && self.index > 0
