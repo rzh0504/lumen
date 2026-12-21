@@ -175,6 +175,7 @@ fn cached_tile(
     image_height: u32,
     tile_x: u32,
     tile_y: u32,
+    window: &mut Window,
 ) -> Option<Arc<RenderImage>> {
     let key = (image.id.0, tile_x, tile_y);
     {
@@ -203,19 +204,27 @@ fn cached_tile(
         downsampled_from: None,
     })
     .ok()?;
-    let mut cache = cache.borrow_mut();
-    cache.tick += 1;
-    let tick = cache.tick;
-    if cache.entries.len() >= MAX_CACHED_TILES
-        && let Some(oldest) = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, (_, last_used))| *last_used)
-            .map(|(key, _)| *key)
-    {
-        cache.entries.remove(&oldest);
+    let evicted = {
+        let mut cache = cache.borrow_mut();
+        cache.tick += 1;
+        let tick = cache.tick;
+        let evicted = if cache.entries.len() >= MAX_CACHED_TILES
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| *key)
+        {
+            cache.entries.remove(&oldest).map(|(tile, _)| tile)
+        } else {
+            None
+        };
+        cache.entries.insert(key, (tile.clone(), tick));
+        evicted
+    };
+    if let Some(evicted) = evicted {
+        let _ = window.drop_image(evicted);
     }
-    cache.entries.insert(key, (tile.clone(), tick));
     Some(tile)
 }
 
@@ -548,34 +557,49 @@ impl LumenApp {
         self.show_notice(message, false, cx);
     }
 
+    fn clear_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take()
+            && !self.thumbs.values().any(|thumb| thumb.id == preview.image.id)
+        {
+            cx.drop_image(preview.image, None);
+        }
+    }
+
     fn restore_target_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
         self.target = self
             .displayed
             .as_ref()
             .map(|displayed| displayed.path.clone());
-        self.preview = None;
+        self.clear_preview(cx);
         self.sync_animation(cx);
         self.set_error_notice(message, cx);
     }
 
-    fn set_preview(&mut self, path: PathBuf, image: Arc<RenderImage>) {
+    fn set_preview(&mut self, path: PathBuf, image: Arc<RenderImage>, cx: &mut Context<Self>) {
         if self.borderless {
-            self.preview = None;
+            self.clear_preview(cx);
             return;
         }
         let size = image.size(0);
         let width = size.width.0.max(0) as u32;
         let height = size.height.0.max(0) as u32;
         if width == 0 || height == 0 {
-            self.preview = None;
+            self.clear_preview(cx);
             return;
         }
-        self.preview = Some(Preview {
+        let next_id = image.id;
+        let previous = self.preview.replace(Preview {
             path,
             image,
             width,
             height,
         });
+        if let Some(previous) = previous
+            && previous.image.id != next_id
+            && !self.thumbs.values().any(|thumb| thumb.id == previous.image.id)
+        {
+            cx.drop_image(previous.image, None);
+        }
     }
 
     // ----- open / drop / settings navigation -----
@@ -698,7 +722,7 @@ impl LumenApp {
         self.borderless_hover_side = None;
         self.borderless_hover_top = false;
         if borderless {
-            self.preview = None;
+            self.clear_preview(cx);
             self.borderless_pinned = false;
             self.borderless_auto_suppressed = false;
             let (return_bounds, maximized) = match window.window_bounds() {
@@ -1307,7 +1331,7 @@ impl LumenApp {
                         let found = entries.iter().position(|entry| entry == &path);
                         this.entries = entries;
                         this.dir = Some(dir);
-                        this.reset_thumbs();
+                        this.reset_thumbs(cx);
                         if let Some(index) = found {
                             this.show_index(index, cx);
                         } else {
@@ -1354,7 +1378,7 @@ impl LumenApp {
                     Ok(entries) => {
                         this.dir = Some(dir);
                         this.entries = entries;
-                        this.reset_thumbs();
+                        this.reset_thumbs(cx);
                         this.show_index(0, cx);
                     }
                     Err(err) => {
@@ -1385,7 +1409,7 @@ impl LumenApp {
         self.cancel_zoom_animation();
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
-        self.preview = None;
+        self.clear_preview(cx);
         self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
         if let Some(cached) = self.cache_get(&path) {
@@ -1402,7 +1426,7 @@ impl LumenApp {
             );
         } else {
             if let Some(thumb) = self.thumbs.get(&path).cloned() {
-                self.set_preview(path.clone(), thumb);
+                self.set_preview(path.clone(), thumb, cx);
             }
             self.request_decode(path, Priority::High, true, cx);
         }
@@ -1676,22 +1700,47 @@ impl LumenApp {
             .displayed
             .as_ref()
             .is_some_and(|displayed| displayed.path == path);
-        self.preview = None;
-        if same {            let new_frame_count = image.frame_count().max(1);
+        self.clear_preview(cx);
+        if same {
+            let new_frame_count = image.frame_count().max(1);
             let upgrade = self
                 .displayed
                 .as_ref()
                 .is_some_and(|displayed| new_frame_count > displayed.image.frame_count());
             if upgrade {
                 let resume_frame = self.anim_frame;
+                let mut replaced_image = None;
+                let mut replaced_preview = None;
                 if let Some(displayed) = self.displayed.as_mut() {
-                    displayed.image = image;
-                    displayed.preview = preview;
+                    if displayed.image.id != image.id {
+                        replaced_image = Some(std::mem::replace(&mut displayed.image, image));
+                    } else {
+                        displayed.image = image;
+                    }
+                    let old_preview = std::mem::replace(&mut displayed.preview, preview);
+                    if let Some(old_preview) = old_preview
+                        && displayed
+                            .preview
+                            .as_ref()
+                            .is_none_or(|current| current.id != old_preview.id)
+                    {
+                        replaced_preview = Some(old_preview);
+                    }
                     displayed.width = width;
                     displayed.height = height;
                     displayed.downsampled_from = downsampled_from;
                     displayed.format_label = format_label;
                     displayed.file_size = file_size;
+                }
+                if let Some(old) = replaced_image
+                    && !self.cache_uses_image(old.id)
+                {
+                    cx.drop_image(old, None);
+                }
+                if let Some(old) = replaced_preview
+                    && !self.cache_uses_image(old.id)
+                {
+                    cx.drop_image(old, None);
                 }
                 self.anim_frame = resume_frame % new_frame_count;
                 self.anim_generation += 1;
@@ -1700,7 +1749,7 @@ impl LumenApp {
             }
         } else {
             let edited = self.edited_paths.contains(&path);
-            self.displayed = Some(Displayed {
+            let previous = self.displayed.replace(Displayed {
                 path,
                 image,
                 preview,
@@ -1711,7 +1760,17 @@ impl LumenApp {
                 file_size,
                 edited,
             });
-            self.tile_cache.borrow_mut().entries.clear();
+            if let Some(previous) = previous {
+                if !self.cache_uses_image(previous.image.id) {
+                    cx.drop_image(previous.image, None);
+                }
+                if let Some(old_preview) = previous.preview
+                    && !self.cache_uses_image(old_preview.id)
+                {
+                    cx.drop_image(old_preview, None);
+                }
+            }
+            self.clear_tile_cache(cx);
             self.sticker_pending_bounds = None;
             let default_zoom = if self.borderless {
                 DefaultZoom::Fit
@@ -2103,6 +2162,46 @@ impl LumenApp {
         })
     }
 
+    fn cache_uses_image(&self, id: gpui::ImageId) -> bool {
+        self.cache.values().any(|entry| {
+            entry.image.id == id || entry.preview.as_ref().is_some_and(|preview| preview.id == id)
+        })
+    }
+
+    fn displayed_uses_image(&self, id: gpui::ImageId) -> bool {
+        self.displayed.as_ref().is_some_and(|displayed| {
+            displayed.image.id == id
+                || displayed
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.id == id)
+        })
+    }
+
+    pub(super) fn clear_tile_cache(&self, cx: &mut Context<Self>) {
+        let tiles: Vec<Arc<RenderImage>> = self
+            .tile_cache
+            .borrow_mut()
+            .entries
+            .drain()
+            .map(|(_, (tile, _))| tile)
+            .collect();
+        for tile in tiles {
+            cx.drop_image(tile, None);
+        }
+    }
+
+    fn drop_cache_entry(&self, entry: CacheEntry, cx: &mut Context<Self>) {
+        if !self.displayed_uses_image(entry.image.id) {
+            cx.drop_image(entry.image, None);
+        }
+        if let Some(preview) = entry.preview
+            && !self.displayed_uses_image(preview.id)
+        {
+            cx.drop_image(preview, None);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cache_insert(
         &mut self,
@@ -2120,7 +2219,17 @@ impl LumenApp {
             + preview.as_deref().map_or(0, render_image_bytes);
         if let Some(old) = self.cache.remove(&path) {
             self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
-            cx.drop_image(old.image, None);
+            if old.image.id != image.id && !self.displayed_uses_image(old.image.id) {
+                cx.drop_image(old.image, None);
+            }
+            if let Some(old_preview) = old.preview
+                && preview
+                    .as_ref()
+                    .is_none_or(|current| current.id != old_preview.id)
+                && !self.displayed_uses_image(old_preview.id)
+            {
+                cx.drop_image(old_preview, None);
+            }
         }
         self.cache_tick += 1;
         self.cache.insert(
@@ -2165,19 +2274,28 @@ impl LumenApp {
             }
             if let Some(entry) = self.cache.remove(&path) {
                 self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
-                cx.drop_image(entry.image, None);
+                self.drop_cache_entry(entry, cx);
             }
         }
     }
 
     // ----- thumbnails -----
 
-    fn reset_thumbs(&mut self) {
+    fn reset_thumbs(&mut self, cx: &mut Context<Self>) {
         self.thumbs_generation += 1;
-        self.thumbs.clear();
+        let preview_id = self.preview.as_ref().map(|preview| preview.image.id);
+        let preview_in_thumbs = preview_id
+            .is_some_and(|id| self.thumbs.values().any(|thumb| thumb.id == id));
+        if let Some(preview) = self.preview.take()
+            && !preview_in_thumbs
+        {
+            cx.drop_image(preview.image, None);
+        }
+        for (_, thumb) in self.thumbs.drain() {
+            cx.drop_image(thumb, None);
+        }
         self.thumb_failed.clear();
         self.thumb_queue.clear();
-        self.preview = None;
         self.preload_skipped.clear();
     }
 
@@ -2222,7 +2340,20 @@ impl LumenApp {
         let keep_start = range.start.saturating_sub(padding);
         let keep_end = (range.end + padding).min(self.entries.len());
         let keep: HashSet<PathBuf> = self.entries[keep_start..keep_end].iter().cloned().collect();
-        self.thumbs.retain(|path, _| keep.contains(path));
+        let evicted_thumbs: Vec<Arc<RenderImage>> = self
+            .thumbs
+            .extract_if(|path, _| !keep.contains(path))
+            .map(|(_, image)| image)
+            .collect();
+        for thumb in evicted_thumbs {
+            if self
+                .preview
+                .as_ref()
+                .is_none_or(|preview| preview.image.id != thumb.id)
+            {
+                cx.drop_image(thumb, None);
+            }
+        }
         self.thumb_failed.retain(|path| keep.contains(path));
 
         let center = self.index;
@@ -2303,7 +2434,7 @@ impl LumenApp {
                 Ok(image) => {
                     self.thumbs.insert(path.clone(), image.clone());
                     if is_target {
-                        self.set_preview(path, image);
+                        self.set_preview(path, image, cx);
                         cx.notify();
                     } else if self.filmstrip_visible {
                         cx.notify();
@@ -2551,16 +2682,16 @@ impl LumenApp {
         let removed = self.entries.iter().position(|entry| entry == &path);
         if let Some(entry) = self.cache.remove(&path) {
             self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
-            if self
-                .displayed
-                .as_ref()
-                .map(|displayed| displayed.path.as_path())
-                != Some(path.as_path())
-            {
-                cx.drop_image(entry.image, None);
-            }
+            self.drop_cache_entry(entry, cx);
         }
-        self.thumbs.remove(&path);
+        if let Some(thumb) = self.thumbs.remove(&path)
+            && self
+                .preview
+                .as_ref()
+                .is_none_or(|preview| preview.image.id != thumb.id)
+        {
+            cx.drop_image(thumb, None);
+        }
         self.thumb_failed.remove(&path);
         self.preload_skipped.remove(&path);
         self.edited_paths.remove(&path);
@@ -2571,18 +2702,30 @@ impl LumenApp {
         };
         self.entries.remove(index);
         if self.entries.is_empty() {
-            self.displayed = None;
+            if let Some(displayed) = self.displayed.take() {
+                if !self.cache_uses_image(displayed.image.id) {
+                    cx.drop_image(displayed.image, None);
+                }
+                if let Some(preview) = displayed.preview
+                    && !self.cache_uses_image(preview.id)
+                {
+                    cx.drop_image(preview, None);
+                }
+            }
             self.target = None;
-            self.preview = None;
+            self.clear_preview(cx);
             self.dir = None;
             self.index = 0;
             self.filmstrip_visible = false;
             self.drag = None;
             self.sticker_drag = None;
-            self.tile_cache.borrow_mut().entries.clear();
-            self.reset_thumbs();
+            self.clear_tile_cache(cx);
+            self.reset_thumbs(cx);
             for (_, entry) in self.cache.drain() {
                 cx.drop_image(entry.image, None);
+                if let Some(preview) = entry.preview {
+                    cx.drop_image(preview, None);
+                }
             }
             self.cache_bytes = 0;
             self.anim_frame = 0;
@@ -3722,6 +3865,7 @@ impl LumenApp {
                                     source_height,
                                     tile_x,
                                     tile_y,
+                                    window,
                                 ) else {
                                     continue;
                                 };
