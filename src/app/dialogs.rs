@@ -14,6 +14,7 @@ pub(super) struct RenameDialog {
     path: PathBuf,
     input: Entity<TextInput>,
     error: Option<String>,
+    renaming: bool,
 }
 
 impl LumenApp {
@@ -44,6 +45,7 @@ impl LumenApp {
             path,
             input,
             error: None,
+            renaming: false,
         });
         cx.notify();
     }
@@ -53,6 +55,13 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<LumenApp>,
     ) {
+        if self
+            .rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.renaming)
+        {
+            return;
+        }
         if self.rename_dialog.take().is_some() {
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -64,6 +73,13 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<LumenApp>,
     ) {
+        if self
+            .rename_dialog
+            .as_ref()
+            .is_none_or(|dialog| dialog.renaming)
+        {
+            return;
+        }
         let Some(path) = self.rename_dialog.as_ref().map(|dialog| dialog.path.clone()) else {
             return;
         };
@@ -94,19 +110,44 @@ impl LumenApp {
             self.cancel_rename_dialog(window, cx);
             return;
         }
-        if new_path.exists() && !fileops::same_path_ignore_case(&path, &new_path) {
-            self.set_rename_error("已存在同名文件".into(), cx);
-            return;
+        if let Some(dialog) = self.rename_dialog.as_mut() {
+            dialog.renaming = true;
+            dialog.error = None;
         }
-        match std::fs::rename(&path, &new_path) {
-            Ok(()) => {
-                self.apply_renamed_path(&path, &new_path);
-                self.rename_dialog = None;
-                window.focus(&self.focus_handle, cx);
-                self.set_info_notice(format!("已重命名为 {}", display_name(&new_path)), cx);
-            }
-            Err(err) => self.set_rename_error(format!("重命名失败：{err}"), cx),
-        }
+        cx.notify();
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let rename_from = path.clone();
+            let rename_to = new_path.clone();
+            let task = cx.background_executor().spawn(async move {
+                if rename_to.exists() && !fileops::same_path_ignore_case(&rename_from, &rename_to) {
+                    anyhow::bail!("已存在同名文件");
+                }
+                std::fs::rename(&rename_from, &rename_to)
+                    .map_err(|err| anyhow::anyhow!("重命名失败：{err}"))
+            });
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.apply_renamed_path(&path, &new_path);
+                    this.rename_dialog = None;
+                    this.set_info_notice(format!("已重命名为 {}", display_name(&new_path)), cx);
+                    cx.defer(move |cx| {
+                        let _ = window_handle.update(cx, |this, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                        });
+                    });
+                }
+                Err(err) => {
+                    if let Some(dialog) = this.rename_dialog.as_mut() {
+                        dialog.renaming = false;
+                        dialog.error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_rename_error(&mut self, message: String, cx: &mut Context<LumenApp>) {

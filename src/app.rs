@@ -1494,10 +1494,17 @@ impl LumenApp {
         if !self.in_flight.insert(path.clone()) {
             return;
         }
-        let staged = stage_animation && decode::is_animation_candidate(&path);
         let svg_renderer = cx.svg_renderer();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let staged = if stage_animation {
+                let check_path = path.clone();
+                executor
+                    .spawn(async move { decode::is_animation_candidate(&check_path) })
+                    .await
+            } else {
+                false
+            };
             if staged {
                 if formats::is_webm(&path) {
                     let head_path = path.clone();
@@ -1841,10 +1848,9 @@ impl LumenApp {
             }
             self.evict_cache(cx);
         }
-        let needs_preview = !decode::is_animation_candidate(&path_for_preview)
-            && self.displayed.as_ref().is_some_and(|displayed| {
-                displayed.preview.is_none() && preview_eligible(&displayed.image)
-            });
+        let needs_preview = self.displayed.as_ref().is_some_and(|displayed| {
+            displayed.preview.is_none() && preview_eligible(&displayed.image)
+        });
         if needs_preview {
             let image_for_preview = self
                 .displayed
@@ -1866,9 +1872,13 @@ impl LumenApp {
         cx: &mut Context<Self>,
     ) {
         let task_image = image.clone();
+        let check_path = path.clone();
         let loader = cx
             .background_executor()
             .spawn_with_priority(Priority::Low, async move {
+                if decode::is_animation_candidate(&check_path) {
+                    return None;
+                }
                 build_display_preview(&task_image)
             });
         cx.spawn(async move |this, cx| {
@@ -2492,16 +2502,23 @@ impl LumenApp {
             self.set_error_notice("请先选择至少一种文件格式".into(), cx);
             return;
         }
-        match crate::associations::register(&extensions) {
-            Ok(()) => self.set_info_notice(
-                format!(
-                    "已注册 {} 种格式；如默认应用未切换，请点「设为默认…」或右键选择 Lumen",
-                    selected.len()
+        let count = selected.len();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::associations::register(&extensions) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.set_info_notice(
+                    format!(
+                        "已注册 {count} 种格式；如默认应用未切换，请点「设为默认…」或右键选择 Lumen"
+                    ),
+                    cx,
                 ),
-                cx,
-            ),
-            Err(err) => self.set_error_notice(format!("注册文件关联失败：{err:#}"), cx),
-        }
+                Err(err) => this.set_error_notice(format!("注册文件关联失败：{err:#}"), cx),
+            });
+        })
+        .detach();
     }
 
     fn open_default_apps(&mut self, cx: &mut Context<Self>) {
@@ -2511,10 +2528,17 @@ impl LumenApp {
     }
 
     fn unregister_associations(&mut self, cx: &mut Context<Self>) {
-        match crate::associations::unregister() {
-            Ok(()) => self.set_info_notice("已取消文件关联注册".into(), cx),
-            Err(err) => self.set_error_notice(format!("取消文件关联注册失败：{err:#}"), cx),
-        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::associations::unregister() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.set_info_notice("已取消文件关联注册".into(), cx),
+                Err(err) => this.set_error_notice(format!("取消文件关联注册失败：{err:#}"), cx),
+            });
+        })
+        .detach();
     }
 
     // ----- context menu / file actions -----
@@ -2693,7 +2717,7 @@ impl LumenApp {
         cx.reveal_path(&path);
     }
 
-    fn delete_current_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_current_image(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
@@ -2701,7 +2725,26 @@ impl LumenApp {
         self.dismiss_zoom_menu(cx);
         self.context_menu = None;
         self.context_edit_submenu = false;
-        if let Err(err) = crate::platform::recycle_path(&path) {
+        let task_path = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::platform::recycle_path(&task_path) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.on_current_image_deleted(path, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_current_image_deleted(
+        &mut self,
+        path: PathBuf,
+        result: Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = result {
             let message = format!("删除 {} 失败：{err:#}", display_name(&path));
             self.set_error_notice(message, cx);
             return;
@@ -2760,7 +2803,7 @@ impl LumenApp {
             self.anim_running = false;
             self.sync_animation(cx);
             if self.borderless {
-                self.set_borderless(false, window, cx);
+                self.leave_borderless_if_empty(cx);
             }
             self.set_info_notice(
                 format!("已删除 {}，文件夹已没有图片", display_name(&path)),
