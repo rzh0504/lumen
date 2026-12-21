@@ -1555,7 +1555,9 @@ impl LumenApp {
         if finished {
             self.in_flight.remove(&path);
         }
-        if self.cache.contains_key(&path) {
+        if self.cache.get(&path).is_some_and(|cached| {
+            cached.image.frame_count() >= loaded.image.frame_count()
+        }) {
             return;
         }
         let is_target = self.target.as_deref() == Some(path.as_path());
@@ -1679,6 +1681,15 @@ impl LumenApp {
                 }
             }
             Err(err) => {
+                if self
+                    .cache
+                    .get(&path)
+                    .is_some_and(|entry| entry.image.frame_count() <= 1)
+                    && let Some(entry) = self.cache.remove(&path)
+                {
+                    self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+                    self.drop_cache_entry(entry, cx);
+                }
                 if is_target {
                     let message = format!("无法打开 {}：{err:#}", display_name(&path));
                     if let Some(displayed) = &self.displayed {
