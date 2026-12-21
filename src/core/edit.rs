@@ -394,12 +394,20 @@ pub fn composite_rgba(
                 continue;
             }
             let inverse = 255 - alpha;
-            for (channel, source) in [(0usize, patch[src + 2]), (1, patch[src + 1]), (2, patch[src])] {
-                buf[dst + channel] =
-                    ((source as u32 * alpha + buf[dst + channel] as u32 * inverse + 127) / 255) as u8;
+            let dst_alpha = buf[dst + 3] as u32;
+            let dst_weight = (dst_alpha * inverse + 127) / 255;
+            let out_alpha = (alpha + dst_weight).min(255);
+            if out_alpha == 0 {
+                buf[dst..dst + 4].fill(0);
+                continue;
             }
-            let out_alpha = alpha + (buf[dst + 3] as u32 * inverse + 127) / 255;
-            buf[dst + 3] = out_alpha.min(255) as u8;
+            for (channel, source) in [(0usize, patch[src + 2]), (1, patch[src + 1]), (2, patch[src])] {
+                let blended =
+                    (source as u32 * alpha + buf[dst + channel] as u32 * dst_weight + out_alpha / 2)
+                        / out_alpha;
+                buf[dst + channel] = blended.min(255) as u8;
+            }
+            buf[dst + 3] = out_alpha as u8;
         }
     }
     Ok(())
@@ -576,5 +584,11 @@ mod tests {
         composite_rgba(&mut buf, 2, 1, 0, 0, 1, 1, &patch).unwrap();
         assert_eq!(pixel(&buf, 2, 0, 0), [128, 128, 128, 255]);
         assert_eq!(pixel(&buf, 2, 1, 0), [0, 0, 0, 255]);
+
+        // Transparent destination should keep the source color without dark fringing.
+        let mut transparent = vec![0u8; 4];
+        let red_half = [255u8, 0, 0, 128];
+        composite_rgba(&mut transparent, 1, 1, 0, 0, 1, 1, &red_half).unwrap();
+        assert_eq!(pixel(&transparent, 1, 0, 0), [0, 0, 255, 128]);
     }
 }
