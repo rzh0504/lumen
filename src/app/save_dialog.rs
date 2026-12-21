@@ -199,11 +199,16 @@ impl LumenApp {
         let options = dialog.encode_options();
         let extension = format.extension(&source);
         let dest = dialog.dir.join(format!("{stem}.{extension}"));
-        if dest == source {
+        if fileops::same_path_ignore_case(&dest, &source) {
             self.set_save_dialog_error("保存位置与当前文件相同".into(), cx);
             return;
         }
-        if dest.exists() && dialog.confirmed_overwrite.as_ref() != Some(&dest) {
+        if dest.exists()
+            && dialog
+                .confirmed_overwrite
+                .as_ref()
+                .is_none_or(|confirmed| !fileops::same_path_ignore_case(confirmed, &dest))
+        {
             if let Some(dialog) = self.save_dialog.as_mut() {
                 dialog.confirmed_overwrite = Some(dest.clone());
             }

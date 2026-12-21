@@ -74,13 +74,14 @@ pub fn wallpaper_bmp(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Case-insensitive path comparison used to allow case-only renames on Windows.
+/// Case-insensitive path comparison used for Windows path identity checks.
 pub fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
     let normalize = |path: &Path| {
-        (
-            path.parent().map(|parent| parent.to_string_lossy().to_lowercase()),
-            path.file_name().map(|name| name.to_string_lossy().to_lowercase()),
-        )
+        let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s
     };
     normalize(a) == normalize(b)
 }
@@ -187,6 +188,14 @@ mod tests {
         assert!(same_path_ignore_case(
             Path::new("C:/Pics/Photo.JPG"),
             Path::new("C:/Pics/photo.jpg")
+        ));
+        assert!(same_path_ignore_case(
+            Path::new("C:\\Pics\\Photo.JPG"),
+            Path::new("C:/pics/photo.jpg")
+        ));
+        assert!(same_path_ignore_case(
+            Path::new("C:\\Pics\\"),
+            Path::new("c:/pics")
         ));
         assert!(!same_path_ignore_case(
             Path::new("C:/Pics/photo.jpg"),
