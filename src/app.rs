@@ -4105,12 +4105,21 @@ impl LumenApp {
                         .child(format!("{} × {}", width, height)),
                 );
             }
-            left = left.child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(palette().text_muted))
-                    .child(format_bytes(displayed.file_size)),
-            );
+            if displayed.edited {
+                left = left.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(palette().accent))
+                        .child("已编辑（未保存）"),
+                );
+            } else {
+                left = left.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(palette().text_muted))
+                        .child(format_bytes(displayed.file_size)),
+                );
+            }
             if !editing
                 && let Some((source_width, source_height)) = displayed.downsampled_from
             {

@@ -407,6 +407,10 @@ impl LumenApp {
         let edited_width = editor.width;
         let edited_height = editor.height;
         editor.release_transient_images(true, cx);
+        let downsampled_from = self
+            .displayed
+            .as_ref()
+            .and_then(|displayed| displayed.downsampled_from);
         let format_label = self
             .displayed
             .as_ref()
@@ -431,7 +435,7 @@ impl LumenApp {
             old_displayed_preview = displayed.preview.take();
             displayed.width = edited_width;
             displayed.height = edited_height;
-            displayed.downsampled_from = None;
+            displayed.downsampled_from = downsampled_from;
             displayed.file_size = file_size;
             displayed.edited = true;
         }
@@ -448,7 +452,7 @@ impl LumenApp {
             None,
             edited_width,
             edited_height,
-            None,
+            downsampled_from,
             format_label,
             file_size,
             cx,
