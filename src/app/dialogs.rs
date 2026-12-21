@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    Stateful, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, Stateful,
+    Window, div, prelude::*, px, rgb,
 };
 use lumen::core::fileops;
 
@@ -18,11 +18,7 @@ pub(super) struct RenameDialog {
 }
 
 impl LumenApp {
-    pub(super) fn open_rename_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    pub(super) fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         if self.settings_open || self.borderless || self.modal_open() {
             return;
         }
@@ -35,12 +31,7 @@ impl LumenApp {
             .unwrap_or_else(|| display_name(&path));
         let input = cx.new(|cx| TextInput::new(cx, stem));
         window.focus(&input.read(cx).focus_handle(cx), cx);
-        self.menu_open = false;
-        self.zoom_menu_open = false;
-        self.zoom_input = None;
-        self.zoom_input_error = false;
-        self.context_menu = None;
-        self.context_edit_submenu = false;
+        self.close_all_popovers(cx);
         self.rename_dialog = Some(RenameDialog {
             path,
             input,
@@ -50,11 +41,7 @@ impl LumenApp {
         cx.notify();
     }
 
-    pub(super) fn cancel_rename_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    pub(super) fn cancel_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         if self
             .rename_dialog
             .as_ref()
@@ -80,7 +67,11 @@ impl LumenApp {
         {
             return;
         }
-        let Some(path) = self.rename_dialog.as_ref().map(|dialog| dialog.path.clone()) else {
+        let Some(path) = self
+            .rename_dialog
+            .as_ref()
+            .map(|dialog| dialog.path.clone())
+        else {
             return;
         };
         let (stem, composing) = match self.rename_dialog.as_ref() {

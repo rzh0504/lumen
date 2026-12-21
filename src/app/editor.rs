@@ -6,17 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, Edges,
-    Entity, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, RenderImage, Rgba, Stateful, Window, canvas, div, point,
-    prelude::*, px, quad, rgb, size, svg, transparent_black,
+    Entity, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, Point, RenderImage, Rgba, Stateful, Window, canvas, div, point, prelude::*, px, quad,
+    rgb, size, svg, transparent_black,
 };
 use lumen::core::decode::RasterImage;
 use lumen::core::edit;
 use lumen::core::view::{self, SizeF};
 
 use super::dialogs::dialog_button;
+use super::loader::raster_to_render_image;
 use super::text_input::TextInput;
-use super::{LumenApp, TITLEBAR_HEIGHT, raster_to_render_image};
+use super::{LumenApp, TITLEBAR_HEIGHT};
 use crate::assets::*;
 use crate::theme::*;
 
@@ -276,18 +277,18 @@ impl Editor {
     fn pop_history_without_drop(&mut self) {
         if let Some((_, _, snapshot)) = self.history.pop() {
             let size = snapshot.size(0);
-            self.history_bytes = self.history_bytes.saturating_sub(
-                size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4,
-            );
+            self.history_bytes = self
+                .history_bytes
+                .saturating_sub(size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4);
         }
     }
 
     fn undo(&mut self, cx: &mut Context<LumenApp>) {
         if let Some((width, height, preview)) = self.history.pop() {
             let size = preview.size(0);
-            self.history_bytes = self.history_bytes.saturating_sub(
-                size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4,
-            );
+            self.history_bytes = self
+                .history_bytes
+                .saturating_sub(size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4);
             let discarded = std::mem::replace(&mut self.preview, preview);
             self.drop_transient_image(discarded, cx);
             self.error = None;
@@ -373,10 +374,7 @@ impl LumenApp {
         let preview = displayed.image.clone();
         let initial = preview.clone();
         let text_input = cx.new(|cx| TextInput::new(cx, ""));
-        self.menu_open = false;
-        self.context_menu = None;
-        self.context_edit_submenu = false;
-        self.dismiss_zoom_menu(cx);
+        self.close_all_popovers(cx);
         self.cancel_zoom_animation();
         self.zoom_osd = None;
         self.filmstrip_visible = false;
@@ -472,8 +470,10 @@ impl LumenApp {
         if let Some(displayed) = self.displayed.as_mut() {
             displayed.path = path.clone();
             if displayed.image.id != edited_image.id {
-                old_displayed_image =
-                    Some(std::mem::replace(&mut displayed.image, edited_image.clone()));
+                old_displayed_image = Some(std::mem::replace(
+                    &mut displayed.image,
+                    edited_image.clone(),
+                ));
             } else {
                 displayed.image = edited_image.clone();
             }
@@ -487,10 +487,7 @@ impl LumenApp {
         self.clear_tile_cache(cx);
         self.drag = None;
         self.cancel_zoom_animation();
-        self.dismiss_zoom_menu(cx);
-        self.context_menu = None;
-        self.context_edit_submenu = false;
-        self.menu_open = false;
+        self.close_all_popovers(cx);
         self.cache_insert(
             path.clone(),
             edited_image.clone(),
@@ -553,9 +550,10 @@ impl LumenApp {
     }
 
     fn refocus_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        let input = self.editor.as_ref().and_then(|editor| {
-            (editor.tool == EditTool::Text).then(|| editor.text_input.clone())
-        });
+        let input = self
+            .editor
+            .as_ref()
+            .and_then(|editor| (editor.tool == EditTool::Text).then(|| editor.text_input.clone()));
         if let Some(input) = input {
             window.focus(&input.read(cx).focus_handle(cx), cx);
         } else {
@@ -563,12 +561,7 @@ impl LumenApp {
         }
     }
 
-    fn editor_rotate(
-        &mut self,
-        clockwise: bool,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    fn editor_rotate(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<LumenApp>) {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -581,12 +574,7 @@ impl LumenApp {
         cx.notify();
     }
 
-    fn editor_flip(
-        &mut self,
-        horizontal: bool,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    fn editor_flip(&mut self, horizontal: bool, window: &mut Window, cx: &mut Context<LumenApp>) {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
@@ -917,7 +905,8 @@ impl LumenApp {
                     width: f32::from(bounds.size.width),
                     height: f32::from(bounds.size.height),
                 };
-                let resolved = view::resolve(state, viewport, image_size, pixel_scale, allow_upscale);
+                let resolved =
+                    view::resolve(state, viewport, image_size, pixel_scale, allow_upscale);
                 let logical = resolved.scale / pixel_scale;
                 if logical <= 0.0 || !logical.is_finite() {
                     return;
@@ -937,14 +926,8 @@ impl LumenApp {
                     origin: point(px(left), px(top)),
                     size: size(px(draw_width), px(draw_height)),
                 };
-                let _ = window.paint_image(
-                    bounds,
-                    image_bounds,
-                    Corners::default(),
-                    image,
-                    0,
-                    false,
-                );
+                let _ =
+                    window.paint_image(bounds, image_bounds, Corners::default(), image, 0, false);
                 let Some(((x0, y0), (x1, y1))) = drag else {
                     return;
                 };
@@ -1101,11 +1084,7 @@ fn tool_menu_row(
     row
 }
 
-pub(super) fn render_tool_submenu(
-    x: f32,
-    y: f32,
-    cx: &mut Context<LumenApp>,
-) -> Stateful<Div> {
+pub(super) fn render_tool_submenu(x: f32, y: f32, cx: &mut Context<LumenApp>) -> Stateful<Div> {
     let mut menu = div()
         .id("lumen-edit-submenu")
         .absolute()
@@ -1142,7 +1121,7 @@ pub(super) fn render_edit_menu(
     window: &Window,
     cx: &mut Context<LumenApp>,
 ) -> Stateful<Div> {
-    let Some(position) = app.context_menu else {
+    let Some(position) = app.context_menu_position() else {
         return div().id("lumen-edit-menu");
     };
     let Some(editor) = app.editor.as_ref() else {
@@ -1268,57 +1247,55 @@ pub(super) fn render_edit_menu(
         }
         menu = menu.child(stroke_row);
     }
-    menu = menu
-        .child(menu_divider())
-        .child(
-            div()
-                .h(px(MENU_ROW_HEIGHT))
-                .mx(px(4.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(chip(
-                    ("edit-menu-op", 0),
-                    "左转",
-                    false,
-                    true,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.editor_rotate(false, window, cx);
-                    }),
-                ))
-                .child(chip(
-                    ("edit-menu-op", 1),
-                    "右转",
-                    false,
-                    true,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.editor_rotate(true, window, cx);
-                    }),
-                ))
-                .child(chip(
-                    ("edit-menu-op", 2),
-                    "水平镜像",
-                    false,
-                    true,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.editor_flip(true, window, cx);
-                    }),
-                ))
-                .child(chip(
-                    ("edit-menu-op", 3),
-                    "垂直镜像",
-                    false,
-                    true,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.editor_flip(false, window, cx);
-                    }),
-                )),
-        );
+    menu = menu.child(menu_divider()).child(
+        div()
+            .h(px(MENU_ROW_HEIGHT))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(chip(
+                ("edit-menu-op", 0),
+                "左转",
+                false,
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.editor_rotate(false, window, cx);
+                }),
+            ))
+            .child(chip(
+                ("edit-menu-op", 1),
+                "右转",
+                false,
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.editor_rotate(true, window, cx);
+                }),
+            ))
+            .child(chip(
+                ("edit-menu-op", 2),
+                "水平镜像",
+                false,
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.editor_flip(true, window, cx);
+                }),
+            ))
+            .child(chip(
+                ("edit-menu-op", 3),
+                "垂直镜像",
+                false,
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.editor_flip(false, window, cx);
+                }),
+            )),
+    );
     let mut history_row = div()
         .h(px(MENU_ROW_HEIGHT))
         .mx(px(4.))
@@ -1355,37 +1332,34 @@ pub(super) fn render_edit_menu(
                 .child("已修改"),
         );
     }
-    menu = menu
-        .child(history_row)
-        .child(menu_divider())
-        .child(
-            div()
-                .h(px(MENU_ROW_HEIGHT))
-                .mx(px(4.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .child(dialog_button(
-                    "edit-menu-cancel",
-                    "取消",
-                    false,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.cancel_editor(window, cx);
-                    }),
-                ))
-                .child(dialog_button(
-                    "edit-menu-save",
-                    "保存…",
-                    true,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu(cx);
-                        this.confirm_editor(window, cx);
-                    }),
-                )),
-        );
+    menu = menu.child(history_row).child(menu_divider()).child(
+        div()
+            .h(px(MENU_ROW_HEIGHT))
+            .mx(px(4.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .child(dialog_button(
+                "edit-menu-cancel",
+                "取消",
+                false,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.cancel_editor(window, cx);
+                }),
+            ))
+            .child(dialog_button(
+                "edit-menu-save",
+                "保存…",
+                true,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu(cx);
+                    this.confirm_editor(window, cx);
+                }),
+            )),
+    );
     menu
 }
 

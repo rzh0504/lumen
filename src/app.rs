@@ -1,31 +1,34 @@
+mod cache;
 mod dialogs;
 mod editor;
+mod loader;
 mod save_dialog;
 mod settings_page;
 mod text_input;
+mod thumbnails;
+mod viewport;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
-    Div, Edges, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point,
-    Priority, Render, RenderImage, ScrollDelta, ScrollEvent, Stateful, SvgRenderer, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, actions, canvas,
-    div, point, prelude::*, px, quad, rgb, size, svg, transparent_black,
+    Div, Edges, Entity, ExternalPaths, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point, Priority, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Stateful, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, actions, canvas, div, point, prelude::*, px,
+    quad, rgb, size, svg, transparent_black,
 };
-use lumen::core::decode::{self, DecodedFile, RasterImage};
+use lumen::core::decode;
 use lumen::core::settings::{DefaultZoom, InteractionQuality, Settings, StoredWindowBounds};
 use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
-use lumen::core::{fileops, formats, resample, scan};
+use lumen::core::{fileops, formats, scan};
 
 use crate::assets::*;
 use crate::platform::{
@@ -34,6 +37,11 @@ use crate::platform::{
 };
 use crate::single_instance::InstanceServer;
 use crate::theme::*;
+use cache::{CacheEntry, TileCache, lookup_tile, schedule_tiles, tiles_ready, visible_tile_coords};
+use loader::{
+    LoadedImage, animation_frame_delay, build_display_preview, load_image, load_preload_image,
+    load_still_image, load_webm_head_image, preview_eligible,
+};
 
 actions!(
     lumen,
@@ -84,6 +92,7 @@ const DISPLAY_PREVIEW_MIN_PIXELS: u64 = 17_000_000;
 const TILE_SIZE: u32 = 512;
 const MAX_CACHED_TILES: usize = 64;
 const MAX_TILED_VISIBLE: u32 = 48;
+const MAX_TILE_TASKS: usize = 8;
 const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
@@ -128,18 +137,6 @@ struct Displayed {
     edited: bool,
 }
 
-struct CacheEntry {
-    image: Arc<RenderImage>,
-    preview: Option<Arc<RenderImage>>,
-    width: u32,
-    height: u32,
-    downsampled_from: Option<(u32, u32)>,
-    format_label: String,
-    file_size: u64,
-    bytes: usize,
-    last_used: u64,
-}
-
 struct DragState {
     start_pointer: Point<Pixels>,
     start_pan: PointF,
@@ -154,72 +151,6 @@ struct ZoomAnimation {
     start: Instant,
     duration: Duration,
     generation: u64,
-}
-
-#[derive(Default)]
-struct TileCache {
-    entries: HashMap<(usize, u32, u32), (Arc<RenderImage>, u64)>,
-    tick: u64,
-}
-
-fn cached_tile(
-    cache: &Rc<RefCell<TileCache>>,
-    image: &Arc<RenderImage>,
-    image_width: u32,
-    image_height: u32,
-    tile_x: u32,
-    tile_y: u32,
-    window: &mut Window,
-) -> Option<Arc<RenderImage>> {
-    let key = (image.id.0, tile_x, tile_y);
-    {
-        let mut cache = cache.borrow_mut();
-        cache.tick += 1;
-        let tick = cache.tick;
-        if let Some((tile, last_used)) = cache.entries.get_mut(&key) {
-            *last_used = tick;
-            return Some(tile.clone());
-        }
-    }
-    let x = tile_x * TILE_SIZE;
-    let y = tile_y * TILE_SIZE;
-    if x >= image_width || y >= image_height {
-        return None;
-    }
-    let width = (image_width - x).min(TILE_SIZE);
-    let height = (image_height - y).min(TILE_SIZE);
-    let bytes = image.as_bytes(0)?;
-    let bgra =
-        resample::crop_bgra(bytes, image_width, image_height, x, y, width, height).ok()?;
-    let tile = raster_to_render_image(RasterImage {
-        width,
-        height,
-        bgra,
-        downsampled_from: None,
-    })
-    .ok()?;
-    let evicted = {
-        let mut cache = cache.borrow_mut();
-        cache.tick += 1;
-        let tick = cache.tick;
-        let evicted = if cache.entries.len() >= MAX_CACHED_TILES
-            && let Some(oldest) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(key, _)| *key)
-        {
-            cache.entries.remove(&oldest).map(|(tile, _)| tile)
-        } else {
-            None
-        };
-        cache.entries.insert(key, (tile.clone(), tick));
-        evicted
-    };
-    if let Some(evicted) = evicted {
-        let _ = window.drop_image(evicted);
-    }
-    Some(tile)
 }
 
 struct Preview {
@@ -246,6 +177,18 @@ struct Notice {
     error: bool,
 }
 
+enum Popover {
+    Main,
+    Zoom {
+        input: Entity<text_input::TextInput>,
+        input_error: bool,
+    },
+    Context {
+        position: Point<Pixels>,
+        edit_submenu: bool,
+    },
+}
+
 pub struct LumenApp {
     focus_handle: FocusHandle,
     window_handle: WindowHandle<LumenApp>,
@@ -261,9 +204,6 @@ pub struct LumenApp {
     slider_drag: bool,
     filmstrip_visible: bool,
     borderless: bool,
-    zoom_menu_open: bool,
-    zoom_input: Option<Entity<text_input::TextInput>>,
-    zoom_input_error: bool,
     zoom_osd: Option<String>,
     zoom_osd_generation: u64,
     zoom_animation: Option<ZoomAnimation>,
@@ -271,8 +211,7 @@ pub struct LumenApp {
     interaction_until: Option<Instant>,
     interaction_timer_running: bool,
     interaction_generation: u64,
-    context_menu: Option<Point<Pixels>>,
-    context_edit_submenu: bool,
+    popover: Option<Popover>,
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
     editor: Option<editor::Editor>,
@@ -301,7 +240,6 @@ pub struct LumenApp {
     anim_running: bool,
     window_active: bool,
     window_visible: bool,
-    menu_open: bool,
     notice_generation: u64,
     borderless_return_bounds: Option<Bounds<Pixels>>,
     borderless_fit_area: Option<SizeF>,
@@ -361,9 +299,6 @@ impl LumenApp {
             slider_drag: false,
             filmstrip_visible: false,
             borderless: false,
-            zoom_menu_open: false,
-            zoom_input: None,
-            zoom_input_error: false,
             zoom_osd: None,
             zoom_osd_generation: 0,
             zoom_animation: None,
@@ -371,8 +306,7 @@ impl LumenApp {
             interaction_until: None,
             interaction_timer_running: false,
             interaction_generation: 0,
-            context_menu: None,
-            context_edit_submenu: false,
+            popover: None,
             rename_dialog: None,
             save_dialog: None,
             editor: None,
@@ -401,7 +335,6 @@ impl LumenApp {
             anim_running: false,
             window_active: window.is_window_active(),
             window_visible: window.is_visible(),
-            menu_open: false,
             notice_generation: 0,
             borderless_return_bounds: None,
             borderless_fit_area: None,
@@ -427,12 +360,8 @@ impl LumenApp {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
-            if !this.window_active
-                && (this.menu_open || this.context_menu.is_some() || this.zoom_menu_open)
-            {
-                this.menu_open = false;
-                this.close_context_menu(cx);
-                this.dismiss_zoom_menu(cx);
+            if !this.window_active && this.popover.is_some() {
+                this.close_all_popovers(cx);
                 cx.notify();
             }
             this.sync_animation(cx);
@@ -544,7 +473,10 @@ impl LumenApp {
 
     fn clear_preview(&mut self, cx: &mut Context<Self>) {
         if let Some(preview) = self.preview.take()
-            && !self.thumbs.values().any(|thumb| thumb.id == preview.image.id)
+            && !self
+                .thumbs
+                .values()
+                .any(|thumb| thumb.id == preview.image.id)
         {
             cx.drop_image(preview.image, None);
         }
@@ -595,7 +527,10 @@ impl LumenApp {
         });
         if let Some(previous) = previous
             && previous.image.id != next_id
-            && !self.thumbs.values().any(|thumb| thumb.id == previous.image.id)
+            && !self
+                .thumbs
+                .values()
+                .any(|thumb| thumb.id == previous.image.id)
         {
             cx.drop_image(previous.image, None);
         }
@@ -679,12 +614,9 @@ impl LumenApp {
             self.cancel_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.cancel_save_dialog(window, cx);
-        } else if self.context_menu.is_some() {
-            self.close_context_menu(cx);
-        } else if self.zoom_menu_open {
+        } else if self.is_zoom_menu_open() {
             self.close_zoom_menu(window, cx);
-        } else if self.menu_open {
-            self.menu_open = false;
+        } else if self.popover.take().is_some() {
             cx.notify();
         } else if self.editor.is_some() {
             self.cancel_editor(window, cx);
@@ -708,12 +640,9 @@ impl LumenApp {
             return;
         }
         self.borderless_pending = false;
-        self.menu_open = false;
-        self.dismiss_zoom_menu(cx);
+        self.close_all_popovers(cx);
         self.zoom_osd = None;
         self.cancel_zoom_animation();
-        self.context_menu = None;
-        self.context_edit_submenu = false;
         self.filmstrip_visible = false;
         self.drag = None;
         self.sticker_drag = None;
@@ -733,7 +662,9 @@ impl LumenApp {
             let normal_bounds = window.bounds();
             let normal_viewer = SizeF {
                 width: f32::from(normal_bounds.size.width).max(1.0),
-                height: (f32::from(normal_bounds.size.height) - TITLEBAR_HEIGHT - BOTTOM_BAR_HEIGHT)
+                height: (f32::from(normal_bounds.size.height)
+                    - TITLEBAR_HEIGHT
+                    - BOTTOM_BAR_HEIGHT)
                     .max(1.0),
             };
             let keep_fixed_scale = if matches!(self.zoom, ZoomMode::Fixed(_)) {
@@ -1117,12 +1048,10 @@ impl LumenApp {
             self.set_borderless(false, window, cx);
         }
         self.settings_open = true;
-        self.menu_open = false;
-        self.close_zoom_menu(window, cx);
+        self.close_all_popovers(cx);
+        window.focus(&self.focus_handle, cx);
         self.zoom_osd = None;
         self.cancel_zoom_animation();
-        self.context_menu = None;
-        self.context_edit_submenu = false;
         self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
@@ -1178,28 +1107,6 @@ impl LumenApp {
         }
     }
 
-    fn refresh_thumb_cache_stats(&mut self, cx: &mut Context<Self>) {
-        self.thumb_stats_generation += 1;
-        let generation = self.thumb_stats_generation;
-        let dir = self.thumb_cache_dir.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { thumbs::cache_stats(&dir) });
-        cx.spawn(async move |this, cx| {
-            let stats = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.thumb_stats_generation != generation {
-                    return;
-                }
-                this.thumb_cache_stats = Some(stats);
-                if this.settings_open && this.settings_section == SettingsSection::Performance {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     fn mutate_settings(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut Settings)) {
         let old = self.settings.clone();
         mutate(&mut self.settings);
@@ -1235,33 +1142,6 @@ impl LumenApp {
             self.interaction_generation += 1;
         }
         cx.notify();
-    }
-
-    fn clear_thumb_cache(&mut self, cx: &mut Context<Self>) {
-        self.thumb_stats_generation += 1;
-        let generation = self.thumb_stats_generation;
-        let dir = self.thumb_cache_dir.clone();
-        let task = cx.background_executor().spawn(async move {
-            let removed = thumbs::clear_cache(&dir);
-            let stats = thumbs::cache_stats(&dir);
-            (removed, stats)
-        });
-        cx.spawn(async move |this, cx| {
-            let (removed, stats) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.thumb_stats_generation != generation {
-                    return;
-                }
-                this.thumb_cache_stats = Some(stats);
-                let message = if removed == 0 {
-                    "缩略图缓存已是空的".to_string()
-                } else {
-                    format!("已清理 {removed} 个缩略图缓存文件")
-                };
-                this.set_info_notice(message, cx);
-            });
-        })
-        .detach();
     }
 
     fn on_drop_paths(
@@ -1414,9 +1294,7 @@ impl LumenApp {
         self.notice = None;
         self.zoom_osd = None;
         self.cancel_zoom_animation();
-        self.dismiss_zoom_menu(cx);
-        self.context_menu = None;
-        self.context_edit_submenu = false;
+        self.close_all_popovers(cx);
         self.clear_preview(cx);
         self.sync_animation(cx);
         self.ensure_visible_thumbs(cx);
@@ -1537,9 +1415,8 @@ impl LumenApp {
             }
             let full_path = path.clone();
             let full_svg = svg_renderer;
-            let full_task = executor.spawn_with_priority(priority, async move {
-                load_image(&full_path, full_svg)
-            });
+            let full_task = executor
+                .spawn_with_priority(priority, async move { load_image(&full_path, full_svg) });
             let result = full_task.await;
             let _ = this.update(cx, |this, cx| this.on_decoded(path, result, cx));
         })
@@ -1556,9 +1433,11 @@ impl LumenApp {
         if finished {
             self.in_flight.remove(&path);
         }
-        if self.cache.get(&path).is_some_and(|cached| {
-            cached.image.frame_count() >= loaded.image.frame_count()
-        }) {
+        if self
+            .cache
+            .get(&path)
+            .is_some_and(|cached| cached.image.frame_count() >= loaded.image.frame_count())
+        {
             return;
         }
         let is_target = self.target.as_deref() == Some(path.as_path());
@@ -1599,10 +1478,9 @@ impl LumenApp {
 
     fn on_still_decoded(&mut self, path: PathBuf, loaded: LoadedImage, cx: &mut Context<Self>) {
         if self.cache.contains_key(&path)
-            || self
-                .displayed
-                .as_ref()
-                .is_some_and(|displayed| displayed.path == path && displayed.image.frame_count() > 1)
+            || self.displayed.as_ref().is_some_and(|displayed| {
+                displayed.path == path && displayed.image.frame_count() > 1
+            })
         {
             return;
         }
@@ -1886,51 +1764,16 @@ impl LumenApp {
         .detach();
     }
 
-    fn on_display_preview_ready(
-        &mut self,
-        path: PathBuf,
-        image: Arc<RenderImage>,
-        preview: Arc<RenderImage>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = false;
-        if let Some(displayed) = self.displayed.as_mut()
-            && displayed.path == path
-            && displayed.image.id == image.id
-            && displayed.image.frame_count() == 1
-            && displayed.preview.is_none()
-        {
-            displayed.preview = Some(preview.clone());
-            changed = true;
-        }
-        let mut added_cache_bytes = 0usize;
-        if let Some(entry) = self.cache.get_mut(&path)
-            && entry.image.id == image.id
-            && entry.preview.is_none()
-        {
-            let bytes = render_image_bytes(&preview);
-            entry.preview = Some(preview);
-            entry.bytes = entry.bytes.saturating_add(bytes);
-            added_cache_bytes = bytes;
-        }
-        if added_cache_bytes > 0 {
-            self.cache_bytes = self.cache_bytes.saturating_add(added_cache_bytes);
-            self.evict_cache(cx);
-        }
-        if changed {
-            cx.notify();
-        }
-    }
-
     fn sync_animation(&mut self, cx: &mut Context<Self>) {
         let frame_count = self
             .displayed
             .as_ref()
             .map(|displayed| displayed.image.frame_count())
             .unwrap_or(0);
-        let target_matches = self.displayed.as_ref().is_some_and(|displayed| {
-            self.target.as_deref() == Some(displayed.path.as_path())
-        });
+        let target_matches = self
+            .displayed
+            .as_ref()
+            .is_some_and(|displayed| self.target.as_deref() == Some(displayed.path.as_path()));
         let should_run = frame_count > 1
             && target_matches
             && self.settings.autoplay_animation
@@ -2007,19 +1850,15 @@ impl LumenApp {
                     }
                     let mut late = now.saturating_duration_since(deadline);
                     let mut frame = (this.anim_frame + 1) % count;
-                    let mut delay = Duration::from_millis(animation_frame_delay(
-                        &displayed.image,
-                        frame,
-                    ));
+                    let mut delay =
+                        Duration::from_millis(animation_frame_delay(&displayed.image, frame));
                     let mut skipped = 0usize;
                     let max_skips = count.min(256);
                     while late >= delay && skipped < max_skips {
                         late -= delay;
                         frame = (frame + 1) % count;
-                        delay = Duration::from_millis(animation_frame_delay(
-                            &displayed.image,
-                            frame,
-                        ));
+                        delay =
+                            Duration::from_millis(animation_frame_delay(&displayed.image, frame));
                         skipped += 1;
                     }
                     if skipped == max_skips {
@@ -2176,313 +2015,12 @@ impl LumenApp {
             || (index + 1 < self.entries.len() && self.entries[index + 1] == path)
     }
 
-    fn cache_get(&mut self, path: &Path) -> Option<LoadedImage> {
-        self.cache_tick += 1;
-        let tick = self.cache_tick;
-        let entry = self.cache.get_mut(path)?;
-        entry.last_used = tick;
-        Some(LoadedImage {
-            image: entry.image.clone(),
-            preview: entry.preview.clone(),
-            width: entry.width,
-            height: entry.height,
-            downsampled_from: entry.downsampled_from,
-            format_label: entry.format_label.clone(),
-            file_size: entry.file_size,
-        })
-    }
-
-    fn cache_uses_image(&self, id: gpui::ImageId) -> bool {
-        self.cache.values().any(|entry| {
-            entry.image.id == id || entry.preview.as_ref().is_some_and(|preview| preview.id == id)
-        })
-    }
-
-    fn displayed_uses_image(&self, id: gpui::ImageId) -> bool {
-        self.displayed.as_ref().is_some_and(|displayed| {
-            displayed.image.id == id
-                || displayed
-                    .preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.id == id)
-        })
-    }
-
-    pub(super) fn clear_tile_cache(&self, cx: &mut Context<Self>) {
-        let tiles: Vec<Arc<RenderImage>> = self
-            .tile_cache
-            .borrow_mut()
-            .entries
-            .drain()
-            .map(|(_, (tile, _))| tile)
-            .collect();
-        for tile in tiles {
-            cx.drop_image(tile, None);
-        }
-    }
-
-    fn drop_cache_entry(&self, entry: CacheEntry, cx: &mut Context<Self>) {
-        if !self.displayed_uses_image(entry.image.id) {
-            cx.drop_image(entry.image, None);
-        }
-        if let Some(preview) = entry.preview
-            && !self.displayed_uses_image(preview.id)
-        {
-            cx.drop_image(preview, None);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cache_insert(
-        &mut self,
-        path: PathBuf,
-        image: Arc<RenderImage>,
-        preview: Option<Arc<RenderImage>>,
-        width: u32,
-        height: u32,
-        downsampled_from: Option<(u32, u32)>,
-        format_label: String,
-        file_size: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let bytes = width as usize * height as usize * 4 * image.frame_count().max(1)
-            + preview.as_deref().map_or(0, render_image_bytes);
-        if let Some(old) = self.cache.remove(&path) {
-            self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
-            if old.image.id != image.id && !self.displayed_uses_image(old.image.id) {
-                cx.drop_image(old.image, None);
-            }
-            if let Some(old_preview) = old.preview
-                && preview
-                    .as_ref()
-                    .is_none_or(|current| current.id != old_preview.id)
-                && !self.displayed_uses_image(old_preview.id)
-            {
-                cx.drop_image(old_preview, None);
-            }
-        }
-        self.cache_tick += 1;
-        self.cache.insert(
-            path,
-            CacheEntry {
-                image,
-                preview,
-                width,
-                height,
-                downsampled_from,
-                format_label,
-                file_size,
-                bytes,
-                last_used: self.cache_tick,
-            },
-        );
-        self.cache_bytes += bytes;
-        self.evict_cache(cx);
-    }
-
-    fn evict_cache(&mut self, cx: &mut Context<Self>) {
-        let budget = self.settings.cache_budget_bytes();
-        if self.cache_bytes <= budget {
-            return;
-        }
-        let pinned = self
-            .displayed
-            .as_ref()
-            .map(|displayed| displayed.path.clone());
-        let mut victims: Vec<(u64, PathBuf)> = self
-            .cache
-            .iter()
-            .filter(|(path, _)| {
-                pinned.as_ref() != Some(*path) && self.target.as_ref() != Some(*path)
-            })
-            .map(|(path, entry)| (entry.last_used, path.clone()))
-            .collect();
-        victims.sort_unstable_by_key(|(last_used, _)| *last_used);
-        for (_, path) in victims {
-            if self.cache_bytes <= budget {
-                break;
-            }
-            if let Some(entry) = self.cache.remove(&path) {
-                self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
-                self.drop_cache_entry(entry, cx);
-            }
-        }
-    }
-
-    // ----- thumbnails -----
-
-    fn reset_thumbs(&mut self, cx: &mut Context<Self>) {
-        self.thumbs_generation += 1;
-        let preview_id = self.preview.as_ref().map(|preview| preview.image.id);
-        let preview_in_thumbs = preview_id
-            .is_some_and(|id| self.thumbs.values().any(|thumb| thumb.id == id));
-        if let Some(preview) = self.preview.take()
-            && !preview_in_thumbs
-        {
-            cx.drop_image(preview.image, None);
-        }
-        for (_, thumb) in self.thumbs.drain() {
-            cx.drop_image(thumb, None);
-        }
-        self.thumb_failed.clear();
-        self.thumb_queue.clear();
-        self.preload_skipped.clear();
-    }
-
-    fn thumb_in_range(&self, path: &Path) -> bool {
-        let range = self.filmstrip_range();
-        self.entries
-            .get(range)
-            .is_some_and(|slice| slice.iter().any(|entry| entry == path))
-    }
-
-    fn filmstrip_count(&self) -> usize {
-        let usable = (self.last_viewport_width.max(480.0) - 24.0 + THUMB_GAP).max(0.0);
-        let mut items = (usable / (THUMB_OUTER_WIDTH + THUMB_GAP)).floor() as usize;
-        items = items.clamp(3, 25);
-        if items.is_multiple_of(2) {
-            items -= 1;
-        }
-        items.max(3)
-    }
-
-    fn filmstrip_range(&self) -> Range<usize> {
-        let len = self.entries.len();
-        if len == 0 {
-            return 0..0;
-        }
-        let count = self.filmstrip_count();
-        let start = if len <= count {
-            0
-        } else {
-            self.index.saturating_sub(count / 2).min(len - count)
-        };
-        start..(start + count).min(len)
-    }
-
-    fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
-        let range = self.filmstrip_range();
-        self.thumb_queue.clear();
-        if range.is_empty() {
-            return;
-        }
-        let padding = range.len().min(16);
-        let keep_start = range.start.saturating_sub(padding);
-        let keep_end = (range.end + padding).min(self.entries.len());
-        let keep: HashSet<PathBuf> = self.entries[keep_start..keep_end].iter().cloned().collect();
-        let evicted_thumbs: Vec<Arc<RenderImage>> = self
-            .thumbs
-            .extract_if(|path, _| !keep.contains(path))
-            .map(|(_, image)| image)
-            .collect();
-        for thumb in evicted_thumbs {
-            if self
-                .preview
-                .as_ref()
-                .is_none_or(|preview| preview.image.id != thumb.id)
-            {
-                cx.drop_image(thumb, None);
-            }
-        }
-        self.thumb_failed.retain(|path| keep.contains(path));
-
-        let center = self.index;
-        let mut order: Vec<usize> = range.collect();
-        order.sort_by_key(|&i| (i as isize - center as isize).unsigned_abs());
-        for i in order {
-            let path = self.entries[i].clone();
-            if self.thumbs.contains_key(&path) || self.thumb_failed.contains(&path) {
-                continue;
-            }
-            if self.thumb_in_flight.iter().any(|(_, active)| active == &path) {
-                continue;
-            }
-            self.thumb_queue.push_back(path);
-        }
-        self.pump_thumb_queue(cx);
-    }
-
-    fn pump_thumb_queue(&mut self, cx: &mut Context<Self>) {
-        while self.thumb_in_flight.len() < THUMB_WORKERS {
-            let Some(path) = self.thumb_queue.pop_front() else {
-                break;
-            };
-            if self.thumbs.contains_key(&path)
-                || self.thumb_failed.contains(&path)
-                || self.thumb_in_flight.iter().any(|(_, active)| active == &path)
-            {
-                continue;
-            }
-            let generation = self.thumbs_generation;
-            self.thumb_in_flight.push((generation, path.clone()));
-            let svg_renderer = cx.svg_renderer();
-            let cache_dir = self.thumb_cache_dir.clone();
-            let task_path = path.clone();
-            let loader = cx
-                .background_executor()
-                .spawn_with_priority(Priority::Low, async move {
-                    let result = load_thumbnail(&task_path, svg_renderer, &cache_dir);
-                    (task_path, result)
-                });
-            cx.spawn(async move |this, cx| {
-                let (path, result) = loader.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.on_thumb_loaded(generation, path, result, cx);
-                });
-            })
-            .detach();
-        }
-    }
-
-    fn on_thumb_loaded(
-        &mut self,
-        generation: u64,
-        path: PathBuf,
-        result: Result<Arc<RenderImage>>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(pos) = self
-            .thumb_in_flight
-            .iter()
-            .position(|(active_generation, active)| {
-                *active_generation == generation && active == &path
-            })
-        {
-            self.thumb_in_flight.remove(pos);
-        }
-        if generation != self.thumbs_generation {
-            self.ensure_visible_thumbs(cx);
-            return;
-        }
-        if self.thumb_in_range(&path) {
-            let is_target = self.target.as_deref() == Some(path.as_path())
-                && self
-                    .displayed
-                    .as_ref()
-                    .is_none_or(|displayed| displayed.path != path);
-            match result {
-                Ok(image) => {
-                    self.thumbs.insert(path.clone(), image.clone());
-                    if is_target {
-                        self.set_preview(path, image, cx);
-                        cx.notify();
-                    } else if self.filmstrip_visible {
-                        cx.notify();
-                    }
-                }
-                Err(_) => {
-                    self.thumb_failed.insert(path);
-                }
-            }
-        }
-        self.pump_thumb_queue(cx);
-    }
-
     // ----- menu / associations -----
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = false;
-        self.dismiss_zoom_menu(cx);
+        if self.is_menu_open() || self.is_zoom_menu_open() {
+            self.close_all_popovers(cx);
+        }
         cx.notify();
     }
 
@@ -2538,20 +2076,20 @@ impl LumenApp {
     // ----- context menu / file actions -----
 
     fn current_path(&self) -> Option<&Path> {
-        self.target
-            .as_deref()
-            .or_else(|| self.displayed.as_ref().map(|displayed| displayed.path.as_path()))
+        self.target.as_deref().or_else(|| {
+            self.displayed
+                .as_ref()
+                .map(|displayed| displayed.path.as_path())
+        })
     }
 
     fn modal_open(&self) -> bool {
-        self.rename_dialog.is_some()
-            || self.save_dialog.is_some()
-            || self.editor.is_some()
+        self.rename_dialog.is_some() || self.save_dialog.is_some() || self.editor.is_some()
     }
 
-    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        self.context_edit_submenu = false;
-        if self.context_menu.take().is_some() {
+    pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.popover, Some(Popover::Context { .. })) {
+            self.popover = None;
             cx.notify();
         }
     }
@@ -2562,9 +2100,68 @@ impl LumenApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.context_edit_submenu {
-            self.context_edit_submenu = false;
+        self.set_context_edit_submenu(false, cx);
+    }
+
+    fn set_context_edit_submenu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(Popover::Context { edit_submenu, .. }) = self.popover.as_mut()
+            && *edit_submenu != open
+        {
+            *edit_submenu = open;
             cx.notify();
+        }
+    }
+
+    fn is_menu_open(&self) -> bool {
+        matches!(self.popover, Some(Popover::Main))
+    }
+
+    fn is_zoom_menu_open(&self) -> bool {
+        matches!(self.popover, Some(Popover::Zoom { .. }))
+    }
+
+    fn toggle_main_menu(&mut self, cx: &mut Context<Self>) {
+        if self.is_menu_open() {
+            self.popover = None;
+        } else {
+            self.dismiss_zoom_menu(cx);
+            self.popover = Some(Popover::Main);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn context_menu_position(&self) -> Option<Point<Pixels>> {
+        match self.popover {
+            Some(Popover::Context { position, .. }) => Some(position),
+            _ => None,
+        }
+    }
+
+    fn context_edit_submenu_open(&self) -> bool {
+        matches!(
+            self.popover,
+            Some(Popover::Context {
+                edit_submenu: true,
+                ..
+            })
+        )
+    }
+
+    fn restore_focus_after_zoom_menu(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |this, window, cx| {
+                if !this.modal_open() && !this.settings_open && !this.borderless {
+                    window.focus(&this.focus_handle, cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn close_all_popovers(&mut self, cx: &mut Context<Self>) {
+        let had_zoom_input = matches!(self.popover.take(), Some(Popover::Zoom { .. }));
+        if had_zoom_input {
+            self.restore_focus_after_zoom_menu(cx);
         }
     }
 
@@ -2582,10 +2179,11 @@ impl LumenApp {
         {
             return;
         }
-        self.menu_open = false;
         self.dismiss_zoom_menu(cx);
-        self.context_edit_submenu = false;
-        self.context_menu = Some(event.position);
+        self.popover = Some(Popover::Context {
+            position: event.position,
+            edit_submenu: false,
+        });
         cx.notify();
     }
 
@@ -2608,8 +2206,10 @@ impl LumenApp {
         let y = f32::from(event.position.y);
         let in_viewer = y >= TITLEBAR_HEIGHT && y <= viewport.height - BOTTOM_BAR_HEIGHT;
         if in_viewer {
-            self.context_edit_submenu = false;
-            self.context_menu = Some(event.position);
+            self.popover = Some(Popover::Context {
+                position: event.position,
+                edit_submenu: false,
+            });
             cx.notify();
         } else {
             self.close_context_menu(cx);
@@ -2661,7 +2261,7 @@ impl LumenApp {
             self.confirm_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.confirm_save_dialog(cx);
-        } else if self.zoom_menu_open && self.zoom_input.is_some() {
+        } else if self.is_zoom_menu_open() {
             self.apply_zoom_input(window, cx);
         }
     }
@@ -2715,10 +2315,7 @@ impl LumenApp {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
-        self.menu_open = false;
-        self.dismiss_zoom_menu(cx);
-        self.context_menu = None;
-        self.context_edit_submenu = false;
+        self.close_all_popovers(cx);
         let task_path = path.clone();
         let task = cx
             .background_executor()
@@ -2850,494 +2447,14 @@ impl LumenApp {
         .detach();
     }
 
-    // ----- viewport / zoom / pan -----
-
-    fn fit_allow_upscale(&self) -> bool {
-        self.borderless || self.settings.fit_allow_upscale
-    }
-
-    fn view_state(&self) -> ViewState {
-        ViewState {
-            zoom: self.zoom,
-            pan: self.pan,
-        }
-    }
-
-    fn image_size(&self) -> Option<SizeF> {
-        if let Some(editor) = self.editor.as_ref() {
-            let (width, height) = editor.dimensions();
-            return Some(SizeF {
-                width: width as f32,
-                height: height as f32,
-            });
-        }
-        self.displayed.as_ref().map(|displayed| SizeF {
-            width: displayed.width as f32,
-            height: displayed.height as f32,
-        })
-    }
-
-    fn viewer_size(&self, window: &Window) -> SizeF {
-        let total = viewport_size(window);
-        let chrome = if self.borderless {
-            0.0
-        } else {
-            TITLEBAR_HEIGHT + BOTTOM_BAR_HEIGHT
-        };
-        SizeF {
-            width: total.width,
-            height: (total.height - chrome).max(1.0),
-        }
-    }
-
-    fn viewer_origin(&self, _window: &Window) -> PointF {
-        PointF {
-            x: 0.0,
-            y: if self.borderless {
-                0.0
-            } else {
-                TITLEBAR_HEIGHT
-            },
-        }
-    }
-
-    fn zoom_at_point(&mut self, factor: f32, cursor: Point<Pixels>, window: &Window) -> bool {
-        self.cancel_zoom_animation();
-        let Some(image_size) = self.image_size() else {
-            return false;
-        };
-        let viewport = self.viewer_size(window);
-        let origin = self.viewer_origin(window);
-        let cursor_from_center = PointF {
-            x: f32::from(cursor.x) - (origin.x + viewport.width / 2.0),
-            y: f32::from(cursor.y) - (origin.y + viewport.height / 2.0),
-        };
-        let next = view::zoom_at(
-            self.view_state(),
-            viewport,
-            image_size,
-            window.scale_factor(),
-            self.fit_allow_upscale(),
-            cursor_from_center,
-            factor,
-        );
-        if next == self.view_state() {
-            return false;
-        }
-        self.zoom = next.zoom;
-        self.pan = next.pan;
-        true
-    }
-
-    fn zoom_at_center(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.borderless {
-            if self.zoom_sticker_at(factor, None, window, cx) {
-                cx.notify();
-            }
-            return;
-        }
-        let viewport = self.viewer_size(window);
-        let origin = self.viewer_origin(window);
-        let center = point(
-            px(origin.x + viewport.width / 2.0),
-            px(origin.y + viewport.height / 2.0),
-        );
-        if self.zoom_at_point(factor, center, window) {
-            self.mark_interaction(cx);
-            self.show_zoom_osd(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn set_zoom_scale(&mut self, target: f32, window: &Window, cx: &mut Context<Self>) {
-        self.cancel_zoom_animation();
-        let Some(image_size) = self.image_size() else {
-            return;
-        };
-        let viewport = self.viewer_size(window);
-        let pixel_scale = window.scale_factor();
-        let current = view::effective_scale(
-            self.view_state(),
-            viewport,
-            image_size,
-            pixel_scale,
-            self.fit_allow_upscale(),
-        );
-        if current <= 0.0 {
-            return;
-        }
-        let factor = target / current;
-        let next = view::zoom_at(
-            self.view_state(),
-            viewport,
-            image_size,
-            pixel_scale,
-            self.fit_allow_upscale(),
-            PointF::default(),
-            factor,
-        );
-        self.zoom = next.zoom;
-        self.pan = next.pan;
-        self.mark_interaction(cx);
-        self.show_zoom_osd(window, cx);
-        cx.notify();
-    }
-
-    fn zoom_in_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at_center(ZOOM_KEY_FACTOR, window, cx);
-    }
-
-    fn zoom_out_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at_center(1.0 / ZOOM_KEY_FACTOR, window, cx);
-    }
-
-    fn current_zoom_percent(&self, window: &Window) -> String {
-        let Some(image_size) = self.image_size() else {
-            return "100".into();
-        };
-        let viewer = self.viewer_size(window);
-        let scale = view::effective_scale(
-            self.view_state(),
-            viewer,
-            image_size,
-            window.scale_factor(),
-            self.fit_allow_upscale(),
-        );
-        format!("{}", (scale * 100.0).round().max(1.0) as i32)
-    }
-
-    fn open_zoom_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.borderless || self.displayed.is_none() {
-            return;
-        }
-        self.menu_open = false;
-        self.context_menu = None;
-        self.context_edit_submenu = false;
-        self.zoom_menu_open = true;
-        self.zoom_input_error = false;
-        let percent = self.current_zoom_percent(window);
-        let input = cx.new(|cx| text_input::TextInput::new(cx, percent));
-        window.focus(&input.read(cx).focus_handle(cx), cx);
-        self.zoom_input = Some(input);
-        cx.notify();
-    }
-
-    fn close_zoom_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_menu_open = false;
-        self.zoom_input = None;
-        self.zoom_input_error = false;
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    fn dismiss_zoom_menu(&mut self, cx: &mut Context<Self>) {
-        let had_input = self.zoom_input.take().is_some();
-        self.zoom_menu_open = false;
-        self.zoom_input_error = false;
-        if had_input {
-            let handle = self.window_handle;
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |this, window, cx| {
-                    if !this.modal_open() && !this.settings_open && !this.borderless {
-                        window.focus(&this.focus_handle, cx);
-                    }
-                });
-            });
-        }
-    }
-
-    fn apply_zoom_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.zoom_input.as_ref() else {
-            return;
-        };
-        let text = {
-            let input = input.read(cx);
-            if input.is_composing() {
-                return;
-            }
-            input.text().trim().to_string()
-        };
-        let cleaned = text.trim_end_matches('%').trim();
-        match cleaned.parse::<f32>() {
-            Ok(percent) if percent.is_finite() && percent > 0.0 => {
-                let scale = (percent / 100.0).clamp(view::MIN_SCALE, view::MAX_SCALE);
-                self.close_zoom_menu(window, cx);
-                self.animate_zoom_to(ZoomMode::Fixed(scale), window, cx);
-            }
-            _ => {
-                self.zoom_input_error = true;
-                cx.notify();
-            }
-        }
-    }
-
-    fn show_zoom_osd(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.borderless
-            || !self.settings.zoom_osd
-            || self.settings_open
-            || self.displayed.is_none()
-        {
-            return;
-        }
-        let percent = format!("{}%", self.current_zoom_percent(window));
-        self.show_zoom_osd_text(percent, cx);
-    }
-
-    fn show_zoom_osd_text(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.borderless || !self.settings.zoom_osd || self.settings_open {
-            return;
-        }
-        self.zoom_osd_generation += 1;
-        let generation = self.zoom_osd_generation;
-        self.zoom_osd = Some(text);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(950))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.zoom_osd_generation == generation && this.zoom_osd.is_some() {
-                    this.zoom_osd = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn cancel_zoom_animation(&mut self) {
-        if self.zoom_animation.take().is_some() {
-            self.zoom_animation_generation += 1;
-        }
-    }
-
-    fn animate_zoom_to(&mut self, target: ZoomMode, window: &Window, cx: &mut Context<Self>) {
-        self.cancel_zoom_animation();
-        let Some(image_size) = self.image_size() else {
-            return;
-        };
-        let viewport = self.viewer_size(window);
-        let pixel_scale = window.scale_factor();
-        let allow_upscale = self.fit_allow_upscale();
-        let current_state = self.view_state();
-        let target_state = match target {
-            ZoomMode::Fit => ViewState {
-                zoom: ZoomMode::Fit,
-                pan: PointF::default(),
-            },
-            ZoomMode::Fixed(scale) => {
-                let current = view::effective_scale(
-                    current_state,
-                    viewport,
-                    image_size,
-                    pixel_scale,
-                    allow_upscale,
-                );
-                if current <= 0.0 {
-                    return;
-                }
-                view::zoom_at(
-                    current_state,
-                    viewport,
-                    image_size,
-                    pixel_scale,
-                    allow_upscale,
-                    PointF::default(),
-                    scale / current,
-                )
-            }
-        };
-        self.drag = None;
-        let from = view::resolve(current_state, viewport, image_size, pixel_scale, allow_upscale);
-        let to = view::resolve(
-            target_state,
-            viewport,
-            image_size,
-            pixel_scale,
-            allow_upscale,
-        );
-        let settled = (from.scale - to.scale).abs() <= f32::EPSILON
-            && (from.pan.x - to.pan.x).abs() <= 0.01
-            && (from.pan.y - to.pan.y).abs() <= 0.01;
-        if self.borderless || settled || cx.reduce_motion() {
-            self.zoom = target_state.zoom;
-            self.pan = target_state.pan;
-            self.show_zoom_osd_text(
-                format!("{}%", (to.scale * 100.0).round().max(1.0) as i32),
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-        self.zoom_animation_generation += 1;
-        let generation = self.zoom_animation_generation;
-        self.zoom_animation = Some(ZoomAnimation {
-            from_scale: from.scale,
-            to_scale: to.scale,
-            from_pan: from.pan,
-            to_pan: to.pan,
-            target_zoom: target_state.zoom,
-            start: Instant::now(),
-            duration: Duration::from_millis(180),
-            generation,
-        });
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(12))
-                    .await;
-                let keep_going = this
-                    .update(cx, |this, cx| this.step_zoom_animation(generation, cx))
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn step_zoom_animation(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
-        let Some(anim) = self.zoom_animation.as_ref() else {
-            return false;
-        };
-        if anim.generation != generation {
-            return false;
-        }
-        let duration = anim.duration.as_secs_f32().max(f32::EPSILON);
-        let progress = (anim.start.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
-        if progress >= 1.0 {
-            let target_zoom = anim.target_zoom;
-            let to_pan = anim.to_pan;
-            let to_scale = anim.to_scale;
-            self.zoom_animation = None;
-            self.zoom = target_zoom;
-            self.pan = to_pan;
-            self.mark_interaction(cx);
-            self.show_zoom_osd_text(
-                format!("{}%", (to_scale * 100.0).round().max(1.0) as i32),
-                cx,
-            );
-            cx.notify();
-            return false;
-        }
-        let eased = 1.0 - (1.0 - progress).powi(3);
-        let scale = anim.from_scale + (anim.to_scale - anim.from_scale) * eased;
-        let pan = PointF {
-            x: anim.from_pan.x + (anim.to_pan.x - anim.from_pan.x) * eased,
-            y: anim.from_pan.y + (anim.to_pan.y - anim.from_pan.y) * eased,
-        };
-        self.zoom = ZoomMode::Fixed(scale);
-        self.pan = pan;
-        self.mark_interaction(cx);
-        cx.notify();
-        true
-    }
-
-    fn mark_interaction(&mut self, cx: &mut Context<Self>) {
-        if self.borderless || self.settings.interaction_quality == InteractionQuality::High {
-            return;
-        }
-        self.interaction_until = Some(Instant::now() + Duration::from_millis(140));
-        if self.interaction_timer_running {
-            return;
-        }
-        self.interaction_timer_running = true;
-        self.interaction_generation += 1;
-        let generation = self.interaction_generation;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        if this.interaction_generation != generation {
-                            this.interaction_timer_running = false;
-                            return false;
-                        }
-                        if let Some(until) = this.interaction_until
-                            && Instant::now() < until
-                        {
-                            return true;
-                        }
-                        this.interaction_until = None;
-                        this.interaction_timer_running = false;
-                        if this.settings.interaction_quality == InteractionQuality::Auto {
-                            cx.notify();
-                        }
-                        false
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn fit_view(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.displayed.is_some() {
-            self.animate_zoom_to(ZoomMode::Fit, window, cx);
-        }
-    }
-
-    fn actual_view(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.displayed.is_some() {
-            self.animate_zoom_to(ZoomMode::Fixed(1.0), window, cx);
-        }
-    }
-
-    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
-            self.zoom_in_step(window, cx);
-        }
-    }
-
-    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
-            self.zoom_out_step(window, cx);
-        }
-    }
-
-    fn on_zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
-            return;
-        }
-        if self.borderless {
-            if self.set_sticker_zoom(ZoomMode::Fit, window, cx) {
-                cx.notify();
-            }
-        } else {
-            self.fit_view(window, cx);
-        }
-    }
-
-    fn on_zoom_actual(&mut self, _: &ZoomActual, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
-            return;
-        }
-        if self.borderless {
-            if self.set_sticker_zoom(ZoomMode::Fixed(1.0), window, cx) {
-                cx.notify();
-            }
-        } else {
-            self.actual_view(window, cx);
-        }
-    }
-
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_open || self.zoom_menu_open || self.context_menu.is_some() {
-            self.menu_open = false;
-            self.dismiss_zoom_menu(cx);
-            self.close_context_menu(cx);
+        if self.popover.is_some() {
+            self.close_all_popovers(cx);
             cx.notify();
             return;
         }
@@ -3587,12 +2704,7 @@ impl LumenApp {
         }
     }
 
-    fn on_root_mouse_up(
-        &mut self,
-        _: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.slider_drag = false;
         self.end_save_dialog_quality_drag();
         self.finish_editor_drag(cx);
@@ -3641,11 +2753,7 @@ impl LumenApp {
                 "title-menu",
                 ICON_MORE,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.menu_open = !this.menu_open;
-                    this.dismiss_zoom_menu(cx);
-                    this.context_menu = None;
-                    this.context_edit_submenu = false;
-                    cx.notify();
+                    this.toggle_main_menu(cx);
                 }),
             ))
         };
@@ -3819,13 +2927,14 @@ impl LumenApp {
             let full_image = displayed.image.clone();
             let frame_count = full_image.frame_count();
             let mut tiled = false;
+            let mut tile_coords = Vec::new();
             let interaction_quality = self.settings.interaction_quality;
             let fast_interaction = !self.borderless
                 && (self.drag.is_some()
                     || self
                         .interaction_until
                         .is_some_and(|until| Instant::now() < until));
-            let (render_image, frame_index) = if frame_count > 1 {
+            let (mut render_image, mut frame_index) = if frame_count > 1 {
                 (full_image.clone(), self.anim_frame % frame_count)
             } else if let Some(preview) = &displayed.preview {
                 let preview_size = preview.size(0);
@@ -3851,13 +2960,44 @@ impl LumenApp {
                         .max(1.0);
                     let tiles_x = (visible_source_width / TILE_SIZE as f32).ceil() as u32;
                     let tiles_y = (visible_source_height / TILE_SIZE as f32).ceil() as u32;
-                    tiled = !self.borderless
-                        && tiles_x.saturating_mul(tiles_y) <= MAX_TILED_VISIBLE;
+                    tiled =
+                        !self.borderless && tiles_x.saturating_mul(tiles_y) <= MAX_TILED_VISIBLE;
+                    if tiled {
+                        tile_coords = visible_tile_coords(
+                            viewer,
+                            state,
+                            image_size,
+                            pixel_scale,
+                            allow_upscale,
+                            displayed.width,
+                            displayed.height,
+                        );
+                        tiled = !tile_coords.is_empty();
+                    }
                     (full_image.clone(), 0)
                 }
             } else {
                 (full_image.clone(), 0)
             };
+            if tiled {
+                let tile_cache = self.tile_cache.clone();
+                let image_id = full_image.id.0;
+                if !tiles_ready(&tile_cache, image_id, &tile_coords) {
+                    schedule_tiles(
+                        &tile_cache,
+                        full_image.clone(),
+                        displayed.width,
+                        displayed.height,
+                        &tile_coords,
+                        cx,
+                    );
+                    if let Some(preview) = displayed.preview.clone() {
+                        render_image = preview;
+                        frame_index = 0;
+                    }
+                    tiled = false;
+                }
+            }
             let canvas_element = if tiled {
                 let source_width = displayed.width;
                 let source_height = displayed.height;
@@ -3870,13 +3010,8 @@ impl LumenApp {
                             width: f32::from(bounds.size.width),
                             height: f32::from(bounds.size.height),
                         };
-                        let resolved = view::resolve(
-                            state,
-                            viewport,
-                            image_size,
-                            pixel_scale,
-                            allow_upscale,
-                        );
+                        let resolved =
+                            view::resolve(state, viewport, image_size, pixel_scale, allow_upscale);
                         let width = image_size.width * resolved.scale / pixel_scale;
                         let height = image_size.height * resolved.scale / pixel_scale;
                         if width <= 0.0 || height <= 0.0 {
@@ -3926,25 +3061,18 @@ impl LumenApp {
                         let tile_y1 = (src_y1 - 1) / TILE_SIZE;
                         for tile_y in tile_y0..=tile_y1 {
                             for tile_x in tile_x0..=tile_x1 {
-                                let Some(tile) = cached_tile(
-                                    &tile_cache,
-                                    &full_image,
-                                    source_width,
-                                    source_height,
-                                    tile_x,
-                                    tile_y,
-                                    window,
-                                ) else {
+                                let Some(tile) =
+                                    lookup_tile(&tile_cache, full_image.id.0, tile_x, tile_y)
+                                else {
                                     continue;
                                 };
                                 let tile_px_x = tile_x * TILE_SIZE;
                                 let tile_px_y = tile_y * TILE_SIZE;
                                 let tile_width = (source_width - tile_px_x).min(TILE_SIZE);
                                 let tile_height = (source_height - tile_px_y).min(TILE_SIZE);
-                                let tile_left =
-                                    left + (tile_px_x as f32 / image_width) * width;
-                                let tile_right = left
-                                    + ((tile_px_x + tile_width) as f32 / image_width) * width;
+                                let tile_left = left + (tile_px_x as f32 / image_width) * width;
+                                let tile_right =
+                                    left + ((tile_px_x + tile_width) as f32 / image_width) * width;
                                 let tile_top = top + (tile_px_y as f32 / image_height) * height;
                                 let tile_bottom = top
                                     + ((tile_px_y + tile_height) as f32 / image_height) * height;
@@ -3978,13 +3106,8 @@ impl LumenApp {
                             width: f32::from(bounds.size.width),
                             height: f32::from(bounds.size.height),
                         };
-                        let resolved = view::resolve(
-                            state,
-                            viewport,
-                            image_size,
-                            pixel_scale,
-                            allow_upscale,
-                        );
+                        let resolved =
+                            view::resolve(state, viewport, image_size, pixel_scale, allow_upscale);
                         let width = image_size.width * resolved.scale / pixel_scale;
                         let height = image_size.height * resolved.scale / pixel_scale;
                         let origin_x = f32::from(bounds.origin.x)
@@ -4059,63 +3182,6 @@ impl LumenApp {
         }
     }
 
-    fn render_filmstrip(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let items: Vec<AnyElement> = self
-            .filmstrip_range()
-            .map(|i| {
-                let path = &self.entries[i];
-                let is_current = i == self.index;
-                let content = match self.thumbs.get(path) {
-                    Some(image) => thumbnail_element(image.clone()),
-                    None => div()
-                        .w(px(THUMB_WIDTH))
-                        .h(px(THUMB_HEIGHT))
-                        .rounded(px(3.))
-                        .bg(rgb(palette().surface_elevated))
-                        .into_any_element(),
-                };
-                div()
-                    .id(("thumb", i))
-                    .flex_none()
-                    .p(px(2.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(if is_current {
-                        rgb(palette().text)
-                    } else {
-                        rgb(0x000000).opacity(0.0)
-                    })
-                    .cursor_pointer()
-                    .when(!is_current, |el| {
-                        el.opacity(0.6).hover(|style| style.opacity(1.0))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.show_index(i, cx);
-                    }))
-                    .child(content)
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .id("lumen-filmstrip")
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .h(px(FILMSTRIP_HEIGHT))
-            .w_full()
-            .bg(rgb(0x101010).opacity(0.62))
-            .border_t_1()
-            .border_color(rgb(0xFFFFFF).opacity(0.07))
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(THUMB_GAP))
-            .children(items)
-    }
-
     fn render_bottom_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let viewer = self.viewer_size(window);
         let pixel_scale = window.scale_factor();
@@ -4188,9 +3254,7 @@ impl LumenApp {
                         .child(format_bytes(displayed.file_size)),
                 );
             }
-            if !editing
-                && let Some((source_width, source_height)) = displayed.downsampled_from
-            {
+            if !editing && let Some((source_width, source_height)) = displayed.downsampled_from {
                 left = left.child(
                     div()
                         .flex_none()
@@ -4266,7 +3330,7 @@ impl LumenApp {
                     .text_color(rgb(palette().text_secondary))
                     .hover(|style| style.bg(rgb(palette().surface_hover)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if this.zoom_menu_open {
+                        if this.is_zoom_menu_open() {
                             this.close_zoom_menu(window, cx);
                         } else {
                             this.open_zoom_menu(window, cx);
@@ -4298,9 +3362,9 @@ impl LumenApp {
                         palette().text_secondary
                     }))
                     .hover(|style| style.bg(rgb(palette().surface_hover)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.fit_view(window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.fit_view(window, cx)),
+                    )
                     .child("适应"),
             )
             .child(self.render_zoom_slider(scale, cx))
@@ -4462,8 +3526,9 @@ impl LumenApp {
             .border_color(rgb(palette().border_strong))
             .shadow_lg()
             .occlude();
-        if let Some(input) = self.zoom_input.clone() {
-            let invalid = self.zoom_input_error;
+        if let Some(Popover::Zoom { input, input_error }) = self.popover.as_ref() {
+            let input = input.clone();
+            let invalid = *input_error;
             menu = menu
                 .child(
                     div()
@@ -4553,7 +3618,7 @@ impl LumenApp {
     }
 
     fn render_context_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(position) = self.context_menu else {
+        let Some(position) = self.context_menu_position() else {
             return div().into_any_element();
         };
         let viewport = window.viewport_size();
@@ -4586,7 +3651,7 @@ impl LumenApp {
         let max_y = (f32::from(viewport.height) - CONTEXT_MENU_HEIGHT - 4.0).max(4.0);
         let x = f32::from(position.x).clamp(4.0, max_x);
         let y = f32::from(position.y).clamp(4.0, max_y);
-        let submenu_open = self.context_edit_submenu;
+        let submenu_open = self.context_edit_submenu_open();
         let edit_item = div()
             .id("ctx-edit")
             .h(px(30.))
@@ -4605,14 +3670,10 @@ impl LumenApp {
             })
             .hover(|style| style.bg(rgb(palette().surface_hover)))
             .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _window, cx| {
-                if !this.context_edit_submenu {
-                    this.context_edit_submenu = true;
-                    cx.notify();
-                }
+                this.set_context_edit_submenu(true, cx);
             }))
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.context_edit_submenu = true;
-                cx.notify();
+                this.set_context_edit_submenu(true, cx);
             }))
             .child(
                 svg()
@@ -4766,8 +3827,10 @@ impl LumenApp {
                 (x - sub_width + 2.0).max(4.0)
             };
             let row_top = y + 4.0 + 3.0 * 30.0;
-            let sub_y = (row_top - 4.0)
-                .clamp(4.0, (f32::from(viewport.height) - sub_height - 4.0).max(4.0));
+            let sub_y = (row_top - 4.0).clamp(
+                4.0,
+                (f32::from(viewport.height) - sub_height - 4.0).max(4.0),
+            );
             overlay = overlay.child(editor::render_tool_submenu(sub_x, sub_y, cx));
         }
         overlay.into_any_element()
@@ -4938,16 +4001,13 @@ impl Render for LumenApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.toggle_borderless_pin(window, cx);
                                     }))
-                                    .child(
-                                        svg()
-                                            .path(ICON_PIN)
-                                            .size(px(14.))
-                                            .text_color(rgb(if self.borderless_pinned {
-                                                palette().accent
-                                            } else {
-                                                palette().text_secondary
-                                            })),
-                                    ),
+                                    .child(svg().path(ICON_PIN).size(px(14.)).text_color(rgb(
+                                        if self.borderless_pinned {
+                                            palette().accent
+                                        } else {
+                                            palette().text_secondary
+                                        },
+                                    ))),
                             )
                             .child(
                                 div()
@@ -5029,13 +4089,13 @@ impl Render for LumenApp {
             } else {
                 let bottom_bar = self.render_bottom_bar(window, cx);
                 root = root.child(bottom_bar);
-                if self.menu_open && self.editor.is_none() {
+                if self.is_menu_open() && self.editor.is_none() {
                     root = root.child(self.render_menu(cx));
                 }
-                if self.zoom_menu_open && self.displayed.is_some() {
+                if self.is_zoom_menu_open() && self.displayed.is_some() {
                     root = root.child(self.render_zoom_menu(cx));
                 }
-                if self.context_menu.is_some() {
+                if self.context_menu_position().is_some() {
                     root = root.child(self.render_context_menu(window, cx));
                 }
                 if let Some(text) = &self.zoom_osd {
@@ -5089,10 +4149,9 @@ fn clamp_window_origin(desired: f32, area_start: f32, area_extent: f32, extent: 
 
 fn sticker_scale_limits(image: SizeF, pixel_scale: f32) -> (f32, f32) {
     let longest = image.width.max(image.height).max(1.0);
-    let max_scale =
-        (BORDERLESS_MAX_WINDOW_PX / longest).clamp(view::MIN_SCALE, view::MAX_SCALE);
-    let min_scale = ((BORDERLESS_MIN_WINDOW_SIDE * pixel_scale) / longest)
-        .clamp(view::MIN_SCALE, max_scale);
+    let max_scale = (BORDERLESS_MAX_WINDOW_PX / longest).clamp(view::MIN_SCALE, view::MAX_SCALE);
+    let min_scale =
+        ((BORDERLESS_MIN_WINDOW_SIDE * pixel_scale) / longest).clamp(view::MIN_SCALE, max_scale);
     (min_scale, max_scale)
 }
 
@@ -5154,10 +4213,7 @@ pub(super) fn slider_widget(
                     let knob = 14.0;
                     window.paint_quad(quad(
                         Bounds {
-                            origin: point(
-                                px(knob_x - knob / 2.0),
-                                px(top + (height - knob) / 2.0),
-                            ),
+                            origin: point(px(knob_x - knob / 2.0), px(top + (height - knob) / 2.0)),
                             size: size(px(knob), px(knob)),
                         },
                         Corners::all(px(knob / 2.0)),
@@ -5413,12 +4469,7 @@ fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
                 .bg(rgb(background))
                 .border_1()
                 .border_color(rgb(border))
-                .child(
-                    svg()
-                        .path(icon)
-                        .size(px(16.))
-                        .text_color(rgb(icon_color)),
-                )
+                .child(svg().path(icon).size(px(16.)).text_color(rgb(icon_color)))
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -5427,324 +4478,6 @@ fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
                 ),
         )
         .into_any_element()
-}
-
-fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let image_size = image.size(0);
-            let image_width = image_size.width.0.max(1) as f32;
-            let image_height = image_size.height.0.max(1) as f32;
-            let box_width = f32::from(bounds.size.width);
-            let box_height = f32::from(bounds.size.height);
-            let scale = (box_width / image_width).min(box_height / image_height);
-            let width = image_width * scale;
-            let height = image_height * scale;
-            let image_bounds = Bounds {
-                origin: point(
-                    bounds.origin.x + px((box_width - width) / 2.0),
-                    bounds.origin.y + px((box_height - height) / 2.0),
-                ),
-                size: size(px(width), px(height)),
-            };
-            let corner_radius = px(3.);
-            let corners = Corners {
-                top_left: corner_radius,
-                top_right: corner_radius,
-                bottom_right: corner_radius,
-                bottom_left: corner_radius,
-            };
-            let _ = window.paint_image(bounds, image_bounds, corners, image, 0, false);
-        },
-    )
-    .w(px(THUMB_WIDTH))
-    .h(px(THUMB_HEIGHT))
-    .into_any_element()
-}
-
-// ----- decoding helpers -----
-
-struct LoadedImage {
-    image: Arc<RenderImage>,
-    preview: Option<Arc<RenderImage>>,
-    width: u32,
-    height: u32,
-    downsampled_from: Option<(u32, u32)>,
-    format_label: String,
-    file_size: u64,
-}
-
-fn loaded_from_raster(
-    raster: RasterImage,
-    format_label: String,
-    file_size: u64,
-) -> Result<LoadedImage> {
-    let downsampled_from = raster.downsampled_from;
-    let width = raster.width;
-    let height = raster.height;
-    Ok(LoadedImage {
-        image: raster_to_render_image(raster)?,
-        preview: None,
-        width,
-        height,
-        downsampled_from,
-        format_label,
-        file_size,
-    })
-}
-
-fn loaded_from_svg(
-    bytes: &[u8],
-    svg_renderer: &SvgRenderer,
-    format_label: String,
-    file_size: u64,
-) -> Result<LoadedImage> {
-    let parsed = svg_renderer.parse_svg(bytes)?;
-    let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
-    let image_size = image.size(0);
-    let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
-    let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
-        SVG_MIN_LONG_SIDE as f32 / longest as f32
-    } else if longest > SVG_MAX_LONG_SIDE {
-        SVG_MAX_LONG_SIDE as f32 / longest as f32
-    } else {
-        1.0
-    };
-    if (scale - 1.0).abs() > f32::EPSILON {
-        image = svg_renderer.render_parsed(&parsed, scale)?;
-    }
-    let image_size = image.size(0);
-    Ok(LoadedImage {
-        image,
-        preview: None,
-        width: image_size.width.0.max(0) as u32,
-        height: image_size.height.0.max(0) as u32,
-        downsampled_from: None,
-        format_label,
-        file_size,
-    })
-}
-
-fn animation_frame_delay(image: &RenderImage, frame: usize) -> u64 {
-    let (numer, denom) = image.delay(frame).numer_denom_ms();
-    if denom == 0 {
-        100
-    } else {
-        (numer as u64 / denom as u64).max(20)
-    }
-}
-
-fn render_image_bytes(image: &RenderImage) -> usize {
-    let size = image.size(0);
-    (size.width.0.max(0) as usize)
-        .saturating_mul(size.height.0.max(0) as usize)
-        .saturating_mul(4)
-        .saturating_mul(image.frame_count().max(1))
-}
-
-fn preview_eligible(image: &RenderImage) -> bool {
-    if image.frame_count() != 1 {
-        return false;
-    }
-    let size = image.size(0);
-    let width = size.width.0.max(0) as u64;
-    let height = size.height.0.max(0) as u64;
-    width.saturating_mul(height) > DISPLAY_PREVIEW_MIN_PIXELS
-        && (width > DISPLAY_PREVIEW_MAX_SIDE as u64 || height > DISPLAY_PREVIEW_MAX_SIDE as u64)
-}
-
-fn build_display_preview(image: &RenderImage) -> Option<Arc<RenderImage>> {
-    if !preview_eligible(image) {
-        return None;
-    }
-    let size = image.size(0);
-    let width = size.width.0.max(0) as u32;
-    let height = size.height.0.max(0) as u32;
-    let bgra = image.as_bytes(0)?;
-    let (preview_width, preview_height, bgra) = resample::area_downscale_bgra(
-        bgra,
-        width,
-        height,
-        DISPLAY_PREVIEW_MAX_SIDE,
-        DISPLAY_PREVIEW_MAX_SIDE,
-    )
-    .ok()?;
-    raster_to_render_image(RasterImage {
-        width: preview_width,
-        height: preview_height,
-        bgra,
-        downsampled_from: None,
-    })
-    .ok()
-}
-
-fn load_preload_image(
-    path: &Path,
-    svg_renderer: SvgRenderer,
-    budget: usize,
-) -> Result<Option<LoadedImage>> {
-    if decode::is_animation_candidate(path) {
-        return Ok(None);
-    }
-    if let Some((width, height)) = decode::probe_dimensions(path) {
-        let estimated_bytes = width as u64 * height as u64 * 4;
-        if estimated_bytes > (budget / 2).max(1) as u64 {
-            return Ok(None);
-        }
-    }
-    let mut loaded = load_image(path, svg_renderer)?;
-    if preview_eligible(&loaded.image) {
-        loaded.preview = build_display_preview(&loaded.image);
-    }
-    Ok(Some(loaded))
-}
-
-fn loaded_from_animation(
-    animation: decode::Animation,
-    format_label: String,
-    file_size: u64,
-) -> Result<LoadedImage> {
-    let first = animation.frames.first().context("动画没有帧")?;
-    let width = first.image.width;
-    let height = first.image.height;
-    let mut frames = Vec::with_capacity(animation.frames.len());
-    for frame in animation.frames {
-        let buffer =
-            image::RgbaImage::from_raw(frame.image.width, frame.image.height, frame.image.bgra)
-                .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
-        frames.push(image::Frame::from_parts(
-            buffer,
-            0,
-            0,
-            image::Delay::from_numer_denom_ms(frame.delay_ms, 1),
-        ));
-    }
-    Ok(LoadedImage {
-        image: Arc::new(RenderImage::new(frames)),
-        preview: None,
-        width,
-        height,
-        downsampled_from: None,
-        format_label,
-        file_size,
-    })
-}
-
-fn load_webm_head_image(path: &Path) -> Result<(LoadedImage, bool)> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
-    let file_size = metadata.len();
-    let format_label = format_label(path);
-    let (decoded, finished) = decode::decode_webm_head(path, WEBM_HEAD_FRAMES)?;
-    let loaded = match decoded {
-        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size)?,
-        DecodedFile::Animation(animation) => {
-            loaded_from_animation(animation, format_label, file_size)?
-        }
-        DecodedFile::Svg(_) => anyhow::bail!("WebM 不应解码为 SVG"),
-    };
-    Ok((loaded, finished))
-}
-
-fn load_still_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
-    let file_size = metadata.len();
-    let format_label = format_label(path);
-    match decode::decode_still_file(path)? {
-        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
-        DecodedFile::Svg(bytes) => {
-            loaded_from_svg(&bytes, &svg_renderer, format_label, file_size)
-        }
-        DecodedFile::Animation(_) => anyhow::bail!("首帧解码不应返回动画"),
-    }
-}
-
-fn load_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
-    let file_size = metadata.len();
-    let format_label = format_label(path);
-    match decode::decode_file(path)? {
-        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
-        DecodedFile::Animation(animation) => {
-            loaded_from_animation(animation, format_label, file_size)
-        }
-        DecodedFile::Svg(bytes) => {
-            loaded_from_svg(&bytes, &svg_renderer, format_label, file_size)
-        }
-    }
-}
-
-fn load_thumbnail(
-    path: &Path,
-    svg_renderer: SvgRenderer,
-    cache_dir: &Path,
-) -> Result<Arc<RenderImage>> {
-    let meta = std::fs::metadata(path)?;
-    let key = thumbs::thumb_key(path, meta.modified().ok(), meta.len());
-    let cache_path = thumbs::cache_file(cache_dir, &key);
-    if let Ok(data) = std::fs::read(&cache_path)
-        && let Some((width, height, bgra)) = thumbs::decode_thumb(&data)
-        && let Ok(image) = raster_to_render_image(RasterImage {
-            width,
-            height,
-            bgra,
-            downsampled_from: None,
-        })
-    {
-        return Ok(image);
-    }
-
-    let decoded = decode::decode_still_file_fit(
-        path,
-        thumbs::THUMB_MAX_WIDTH,
-        thumbs::THUMB_MAX_HEIGHT,
-    )?;
-    let raster = match decoded {
-        DecodedFile::Raster(raster) => raster,
-        DecodedFile::Svg(bytes) => {
-            let parsed = svg_renderer.parse_svg(&bytes)?;
-            let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
-            let image_size = image.size(0);
-            let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
-            if longest > 0 && longest < thumbs::THUMB_MAX_WIDTH {
-                let scale = (thumbs::THUMB_MAX_WIDTH as f32 / longest as f32).min(8.0);
-                image = svg_renderer.render_parsed(&parsed, scale)?;
-            }
-            let image_size = image.size(0);
-            let width = image_size.width.0.max(0) as u32;
-            let height = image_size.height.0.max(0) as u32;
-            let bgra = image.as_bytes(0).context("SVG 光栅化为空")?.to_vec();
-            RasterImage {
-                width,
-                height,
-                bgra,
-                downsampled_from: None,
-            }
-        }
-        DecodedFile::Animation(_) => anyhow::bail!("缩略图只解码首帧"),
-    };
-    let width = raster.width;
-    let height = raster.height;
-    let thumb = thumbs::resize_bgra(
-        raster.bgra,
-        width,
-        height,
-        thumbs::THUMB_MAX_WIDTH,
-        thumbs::THUMB_MAX_HEIGHT,
-    )?;
-    let data = thumbs::encode_thumb(thumb.width, thumb.height, &thumb.bgra);
-    thumbs::save_thumb(cache_dir, &key, &data);
-    raster_to_render_image(thumb)
-}
-
-fn raster_to_render_image(raster: RasterImage) -> Result<Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(raster.width, raster.height, raster.bgra)
-        .ok_or_else(|| anyhow!("像素缓冲区尺寸不符"))?;
-    let frame = image::Frame::new(buffer);
-    Ok(Arc::new(RenderImage::new(vec![frame])))
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
@@ -5769,8 +4502,8 @@ fn format_label(path: &Path) -> String {
     else {
         return "未知".into();
     };
-    if let Some(format) = formats::all_formats()
-        .find(|format| format.extensions.iter().any(|ext| *ext == extension))
+    if let Some(format) =
+        formats::all_formats().find(|format| format.extensions.iter().any(|ext| *ext == extension))
     {
         return format.label.to_string();
     }

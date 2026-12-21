@@ -1,0 +1,334 @@
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use gpui::{
+    AnyElement, Bounds, ClickEvent, Context, Corners, Priority, RenderImage, Stateful, canvas, div,
+    point, prelude::*, px, rgb, size,
+};
+use lumen::core::thumbs;
+
+use super::loader::load_thumbnail;
+use super::{
+    FILMSTRIP_HEIGHT, LumenApp, SettingsSection, THUMB_GAP, THUMB_HEIGHT, THUMB_OUTER_WIDTH,
+    THUMB_WIDTH, THUMB_WORKERS,
+};
+use crate::theme::*;
+
+impl LumenApp {
+    pub(super) fn refresh_thumb_cache_stats(&mut self, cx: &mut Context<Self>) {
+        self.thumb_stats_generation += 1;
+        let generation = self.thumb_stats_generation;
+        let dir = self.thumb_cache_dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { thumbs::cache_stats(&dir) });
+        cx.spawn(async move |this, cx| {
+            let stats = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.thumb_stats_generation != generation {
+                    return;
+                }
+                this.thumb_cache_stats = Some(stats);
+                if this.settings_open && this.settings_section == SettingsSection::Performance {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_thumb_cache(&mut self, cx: &mut Context<Self>) {
+        self.thumb_stats_generation += 1;
+        let generation = self.thumb_stats_generation;
+        let dir = self.thumb_cache_dir.clone();
+        let task = cx.background_executor().spawn(async move {
+            let removed = thumbs::clear_cache(&dir);
+            let stats = thumbs::cache_stats(&dir);
+            (removed, stats)
+        });
+        cx.spawn(async move |this, cx| {
+            let (removed, stats) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.thumb_stats_generation != generation {
+                    return;
+                }
+                this.thumb_cache_stats = Some(stats);
+                let message = if removed == 0 {
+                    "缩略图缓存已是空的".to_string()
+                } else {
+                    format!("已清理 {removed} 个缩略图缓存文件")
+                };
+                this.set_info_notice(message, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn reset_thumbs(&mut self, cx: &mut Context<Self>) {
+        self.thumbs_generation += 1;
+        let preview_id = self.preview.as_ref().map(|preview| preview.image.id);
+        let preview_in_thumbs =
+            preview_id.is_some_and(|id| self.thumbs.values().any(|thumb| thumb.id == id));
+        if let Some(preview) = self.preview.take()
+            && !preview_in_thumbs
+        {
+            cx.drop_image(preview.image, None);
+        }
+        for (_, thumb) in self.thumbs.drain() {
+            cx.drop_image(thumb, None);
+        }
+        self.thumb_failed.clear();
+        self.thumb_queue.clear();
+        self.preload_skipped.clear();
+    }
+
+    fn thumb_in_range(&self, path: &Path) -> bool {
+        let range = self.filmstrip_range();
+        self.entries
+            .get(range)
+            .is_some_and(|slice| slice.iter().any(|entry| entry == path))
+    }
+
+    fn filmstrip_count(&self) -> usize {
+        let usable = (self.last_viewport_width.max(480.0) - 24.0 + THUMB_GAP).max(0.0);
+        let mut items = (usable / (THUMB_OUTER_WIDTH + THUMB_GAP)).floor() as usize;
+        items = items.clamp(3, 25);
+        if items.is_multiple_of(2) {
+            items -= 1;
+        }
+        items.max(3)
+    }
+
+    pub(super) fn filmstrip_range(&self) -> Range<usize> {
+        let len = self.entries.len();
+        if len == 0 {
+            return 0..0;
+        }
+        let count = self.filmstrip_count();
+        let start = if len <= count {
+            0
+        } else {
+            self.index.saturating_sub(count / 2).min(len - count)
+        };
+        start..(start + count).min(len)
+    }
+
+    pub(super) fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
+        let range = self.filmstrip_range();
+        self.thumb_queue.clear();
+        if range.is_empty() {
+            return;
+        }
+        let padding = range.len().min(16);
+        let keep_start = range.start.saturating_sub(padding);
+        let keep_end = (range.end + padding).min(self.entries.len());
+        let keep: HashSet<PathBuf> = self.entries[keep_start..keep_end].iter().cloned().collect();
+        let evicted_thumbs: Vec<Arc<RenderImage>> = self
+            .thumbs
+            .extract_if(|path, _| !keep.contains(path))
+            .map(|(_, image)| image)
+            .collect();
+        for thumb in evicted_thumbs {
+            if self
+                .preview
+                .as_ref()
+                .is_none_or(|preview| preview.image.id != thumb.id)
+            {
+                cx.drop_image(thumb, None);
+            }
+        }
+        self.thumb_failed.retain(|path| keep.contains(path));
+
+        let center = self.index;
+        let mut order: Vec<usize> = range.collect();
+        order.sort_by_key(|&i| (i as isize - center as isize).unsigned_abs());
+        for i in order {
+            let path = self.entries[i].clone();
+            if self.thumbs.contains_key(&path) || self.thumb_failed.contains(&path) {
+                continue;
+            }
+            if self
+                .thumb_in_flight
+                .iter()
+                .any(|(_, active)| active == &path)
+            {
+                continue;
+            }
+            self.thumb_queue.push_back(path);
+        }
+        self.pump_thumb_queue(cx);
+    }
+
+    fn pump_thumb_queue(&mut self, cx: &mut Context<Self>) {
+        while self.thumb_in_flight.len() < THUMB_WORKERS {
+            let Some(path) = self.thumb_queue.pop_front() else {
+                break;
+            };
+            if self.thumbs.contains_key(&path)
+                || self.thumb_failed.contains(&path)
+                || self
+                    .thumb_in_flight
+                    .iter()
+                    .any(|(_, active)| active == &path)
+            {
+                continue;
+            }
+            let generation = self.thumbs_generation;
+            self.thumb_in_flight.push((generation, path.clone()));
+            let svg_renderer = cx.svg_renderer();
+            let cache_dir = self.thumb_cache_dir.clone();
+            let task_path = path.clone();
+            let loader = cx
+                .background_executor()
+                .spawn_with_priority(Priority::Low, async move {
+                    let result = load_thumbnail(&task_path, svg_renderer, &cache_dir);
+                    (task_path, result)
+                });
+            cx.spawn(async move |this, cx| {
+                let (path, result) = loader.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.on_thumb_loaded(generation, path, result, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn on_thumb_loaded(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        result: Result<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self
+            .thumb_in_flight
+            .iter()
+            .position(|(active_generation, active)| {
+                *active_generation == generation && active == &path
+            })
+        {
+            self.thumb_in_flight.remove(pos);
+        }
+        if generation != self.thumbs_generation {
+            self.ensure_visible_thumbs(cx);
+            return;
+        }
+        if self.thumb_in_range(&path) {
+            let is_target = self.target.as_deref() == Some(path.as_path())
+                && self
+                    .displayed
+                    .as_ref()
+                    .is_none_or(|displayed| displayed.path != path);
+            match result {
+                Ok(image) => {
+                    self.thumbs.insert(path.clone(), image.clone());
+                    if is_target {
+                        self.set_preview(path, image, cx);
+                        cx.notify();
+                    } else if self.filmstrip_visible {
+                        cx.notify();
+                    }
+                }
+                Err(_) => {
+                    self.thumb_failed.insert(path);
+                }
+            }
+        }
+        self.pump_thumb_queue(cx);
+    }
+
+    pub(super) fn render_filmstrip(&mut self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let items: Vec<AnyElement> = self
+            .filmstrip_range()
+            .map(|i| {
+                let path = &self.entries[i];
+                let is_current = i == self.index;
+                let content = match self.thumbs.get(path) {
+                    Some(image) => thumbnail_element(image.clone()),
+                    None => div()
+                        .w(px(THUMB_WIDTH))
+                        .h(px(THUMB_HEIGHT))
+                        .rounded(px(3.))
+                        .bg(rgb(palette().surface_elevated))
+                        .into_any_element(),
+                };
+                div()
+                    .id(("thumb", i))
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if is_current {
+                        rgb(palette().text)
+                    } else {
+                        rgb(0x000000).opacity(0.0)
+                    })
+                    .cursor_pointer()
+                    .when(!is_current, |el| {
+                        el.opacity(0.6).hover(|style| style.opacity(1.0))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.show_index(i, cx);
+                    }))
+                    .child(content)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("lumen-filmstrip")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(FILMSTRIP_HEIGHT))
+            .w_full()
+            .bg(rgb(0x101010).opacity(0.62))
+            .border_t_1()
+            .border_color(rgb(0xFFFFFF).opacity(0.07))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(THUMB_GAP))
+            .children(items)
+    }
+}
+
+fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let image_size = image.size(0);
+            let image_width = image_size.width.0.max(1) as f32;
+            let image_height = image_size.height.0.max(1) as f32;
+            let box_width = f32::from(bounds.size.width);
+            let box_height = f32::from(bounds.size.height);
+            let scale = (box_width / image_width).min(box_height / image_height);
+            let width = image_width * scale;
+            let height = image_height * scale;
+            let image_bounds = Bounds {
+                origin: point(
+                    bounds.origin.x + px((box_width - width) / 2.0),
+                    bounds.origin.y + px((box_height - height) / 2.0),
+                ),
+                size: size(px(width), px(height)),
+            };
+            let corner_radius = px(3.);
+            let corners = Corners {
+                top_left: corner_radius,
+                top_right: corner_radius,
+                bottom_right: corner_radius,
+                bottom_left: corner_radius,
+            };
+            let _ = window.paint_image(bounds, image_bounds, corners, image, 0, false);
+        },
+    )
+    .w(px(THUMB_WIDTH))
+    .h(px(THUMB_HEIGHT))
+    .into_any_element()
+}

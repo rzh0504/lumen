@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Stateful, Window,
-    div, prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 use lumen::core::encode::{self, EncodeOptions, FillColor, OutputFormat, PngCompression};
 use lumen::core::fileops;
@@ -72,11 +72,7 @@ impl SaveDialog {
 }
 
 impl LumenApp {
-    pub(super) fn open_save_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    pub(super) fn open_save_dialog(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         if self.settings_open
             || self.rename_dialog.is_some()
             || self.save_dialog.is_some()
@@ -122,12 +118,7 @@ impl LumenApp {
             frame_count: displayed.image.frame_count(),
             downsampled_from: displayed.downsampled_from,
         };
-        self.menu_open = false;
-        self.zoom_menu_open = false;
-        self.zoom_input = None;
-        self.zoom_input_error = false;
-        self.context_menu = None;
-        self.context_edit_submenu = false;
+        self.close_all_popovers(cx);
         self.save_dialog = Some(SaveDialog {
             source: path,
             edited,
@@ -153,11 +144,7 @@ impl LumenApp {
         }
     }
 
-    pub(super) fn cancel_save_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<LumenApp>,
-    ) {
+    pub(super) fn cancel_save_dialog(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         let can_close = self
             .save_dialog
             .as_ref()
@@ -290,7 +277,11 @@ impl LumenApp {
         }
         let options = dialog.encode_options();
         dialog.estimate = Estimate::Pending;
-        let Some(image) = self.displayed.as_ref().map(|displayed| displayed.image.clone()) else {
+        let Some(image) = self
+            .displayed
+            .as_ref()
+            .map(|displayed| displayed.image.clone())
+        else {
             if let Some(dialog) = self.save_dialog.as_mut() {
                 dialog.estimate = Estimate::Failed;
             }
@@ -349,11 +340,7 @@ impl LumenApp {
     }
 
     fn choose_save_directory(&mut self, cx: &mut Context<LumenApp>) {
-        if self
-            .save_dialog
-            .as_ref()
-            .is_none_or(|dialog| dialog.saving)
-        {
+        if self.save_dialog.as_ref().is_none_or(|dialog| dialog.saving) {
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -629,15 +616,18 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
         ))
         .child(form_row(
             "格式",
-            div().flex().child(super::segmented("save-format", 24.0, format_options)),
+            div()
+                .flex()
+                .child(super::segmented("save-format", 24.0, format_options)),
         ));
 
     if edited && tab == SaveTab::Simple {
         body = body.child(note_line("已应用编辑，将按当前像素重新编码保存".into()));
     } else if format == OutputFormat::Original {
-        body = body.child(note_line(
-            format!("直接复制原文件（{}），保留动画与元数据", source_info.format_label),
-        ));
+        body = body.child(note_line(format!(
+            "直接复制原文件（{}），保留动画与元数据",
+            source_info.format_label
+        )));
     } else if source_info.frame_count > 1 {
         body = body.child(note_line("动图转换为静态格式后仅保留首帧".into()));
     }
@@ -678,19 +668,52 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
 
     if tab == SaveTab::Professional {
         if format == OutputFormat::Png {
+            let options: Vec<(&'static str, bool, ClickHandler)> = [
+                PngCompression::Fast,
+                PngCompression::Standard,
+                PngCompression::Best,
+            ]
+            .into_iter()
+            .map(|option| {
+                (
+                    option.label(),
+                    option == png_compression,
+                    click(cx, move |this, cx| {
+                        let changed = this.save_dialog.as_mut().is_some_and(|dialog| {
+                            if dialog.saving || dialog.png_compression == option {
+                                return false;
+                            }
+                            dialog.png_compression = option;
+                            true
+                        });
+                        if changed {
+                            this.refresh_save_estimate(cx);
+                        }
+                    }),
+                )
+            })
+            .collect();
+            body = body.child(form_row(
+                "PNG 压缩",
+                div()
+                    .flex()
+                    .child(super::segmented("save-png", 24.0, options)),
+            ));
+        }
+        if format.uses_fill() {
             let options: Vec<(&'static str, bool, ClickHandler)> =
-                [PngCompression::Fast, PngCompression::Standard, PngCompression::Best]
+                [FillColor::White, FillColor::Black]
                     .into_iter()
                     .map(|option| {
                         (
                             option.label(),
-                            option == png_compression,
+                            option == fill,
                             click(cx, move |this, cx| {
                                 let changed = this.save_dialog.as_mut().is_some_and(|dialog| {
-                                    if dialog.saving || dialog.png_compression == option {
+                                    if dialog.saving || dialog.fill == option {
                                         return false;
                                     }
-                                    dialog.png_compression = option;
+                                    dialog.fill = option;
                                     true
                                 });
                                 if changed {
@@ -701,35 +724,10 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                     })
                     .collect();
             body = body.child(form_row(
-                "PNG 压缩",
-                div().flex().child(super::segmented("save-png", 24.0, options)),
-            ));
-        }
-        if format.uses_fill() {
-            let options: Vec<(&'static str, bool, ClickHandler)> = [FillColor::White, FillColor::Black]
-                .into_iter()
-                .map(|option| {
-                    (
-                        option.label(),
-                        option == fill,
-                        click(cx, move |this, cx| {
-                            let changed = this.save_dialog.as_mut().is_some_and(|dialog| {
-                                if dialog.saving || dialog.fill == option {
-                                    return false;
-                                }
-                                dialog.fill = option;
-                                true
-                            });
-                            if changed {
-                                this.refresh_save_estimate(cx);
-                            }
-                        }),
-                    )
-                })
-                .collect();
-            body = body.child(form_row(
                 "透明填充",
-                div().flex().child(super::segmented("save-fill", 24.0, options)),
+                div()
+                    .flex()
+                    .child(super::segmented("save-fill", 24.0, options)),
             ));
         }
         body = body.child(form_row(
@@ -839,11 +837,9 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                 .left_0()
                 .top_0()
                 .size_full()
-                .on_mouse_move(
-                    cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                        this.drag_save_dialog_quality(event, cx);
-                    }),
-                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                    this.drag_save_dialog_quality(event, cx);
+                }))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _window, cx| {
