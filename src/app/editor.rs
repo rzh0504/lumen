@@ -133,10 +133,16 @@ impl Editor {
         self.drag.is_some()
     }
 
-    fn push_history(&mut self) {
+    fn drop_transient_image(&self, image: Arc<RenderImage>, cx: &mut Context<LumenApp>) {
+        if image.id != self.initial.id {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn push_history(&mut self, cx: &mut Context<LumenApp>) -> bool {
         let size = self.width as usize * self.height as usize * 4;
         if size > HISTORY_BYTE_BUDGET / 2 {
-            return;
+            return false;
         }
         let snapshot = self.preview.clone();
         while !self.history.is_empty()
@@ -148,12 +154,21 @@ impl Editor {
             self.history_bytes = self.history_bytes.saturating_sub(
                 old_size.width.0.max(0) as usize * old_size.height.0.max(0) as usize * 4,
             );
+            self.drop_transient_image(old, cx);
         }
         self.history_bytes += size;
         self.history.push((self.width, self.height, snapshot));
+        true
     }
 
-    fn set_image(&mut self, width: u32, height: u32, bgra: Vec<u8>) -> bool {
+    fn set_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        saved_in_history: bool,
+        cx: &mut Context<LumenApp>,
+    ) -> bool {
         match raster_to_render_image(RasterImage {
             width,
             height,
@@ -161,7 +176,10 @@ impl Editor {
             downsampled_from: None,
         }) {
             Ok(preview) => {
-                self.preview = preview;
+                let previous = std::mem::replace(&mut self.preview, preview);
+                if !saved_in_history {
+                    self.drop_transient_image(previous, cx);
+                }
                 self.width = width;
                 self.height = height;
                 self.drag = None;
@@ -178,6 +196,7 @@ impl Editor {
     fn apply_transform(
         &mut self,
         op: impl FnOnce(u32, u32, &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)>,
+        cx: &mut Context<LumenApp>,
     ) {
         let result = {
             let Some(bytes) = self.preview.as_bytes(0) else {
@@ -187,38 +206,52 @@ impl Editor {
         };
         match result {
             Ok((width, height, bgra)) => {
-                self.push_history();
+                let saved = self.push_history(cx);
                 self.error = None;
-                if !self.set_image(width, height, bgra) {
-                    self.history.pop();
+                if !self.set_image(width, height, bgra, saved, cx) && saved {
+                    self.pop_history_without_drop();
                 }
             }
             Err(err) => self.error = Some(format!("{err:#}")),
         }
     }
 
-    fn apply_draw(&mut self, draw: impl FnOnce(&mut [u8], u32, u32)) {
+    fn apply_draw(
+        &mut self,
+        draw: impl FnOnce(&mut [u8], u32, u32),
+        cx: &mut Context<LumenApp>,
+    ) {
         let Some(bytes) = self.preview.as_bytes(0) else {
             return;
         };
         let mut buf = bytes.to_vec();
         let (width, height) = (self.width, self.height);
         draw(&mut buf, width, height);
-        self.push_history();
+        let saved = self.push_history(cx);
         self.error = None;
-        if !self.set_image(width, height, buf) {
-            self.history.pop();
+        if !self.set_image(width, height, buf, saved, cx) && saved {
+            self.pop_history_without_drop();
         }
     }
 
-    fn undo(&mut self) {
+    fn pop_history_without_drop(&mut self) {
+        if let Some((_, _, snapshot)) = self.history.pop() {
+            let size = snapshot.size(0);
+            self.history_bytes = self.history_bytes.saturating_sub(
+                size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4,
+            );
+        }
+    }
+
+    fn undo(&mut self, cx: &mut Context<LumenApp>) {
         if let Some((width, height, preview)) = self.history.pop() {
             let size = preview.size(0);
             self.history_bytes = self.history_bytes.saturating_sub(
                 size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4,
             );
+            let discarded = std::mem::replace(&mut self.preview, preview);
+            self.drop_transient_image(discarded, cx);
             self.error = None;
-            self.preview = preview;
             self.width = width;
             self.height = height;
             self.drag = None;
@@ -226,15 +259,32 @@ impl Editor {
         }
     }
 
-    fn reset(&mut self) {
-        self.preview = self.initial.clone();
+    fn reset(&mut self, cx: &mut Context<LumenApp>) {
+        let current = std::mem::replace(&mut self.preview, self.initial.clone());
+        self.drop_transient_image(current, cx);
+        let history = std::mem::take(&mut self.history);
+        for (_, _, snapshot) in history {
+            self.drop_transient_image(snapshot, cx);
+        }
         self.width = self.initial_width;
         self.height = self.initial_height;
-        self.history.clear();
         self.history_bytes = 0;
         self.error = None;
         self.drag = None;
         self.dirty = false;
+    }
+
+    fn release_transient_images(self, keep_current: bool, cx: &mut Context<LumenApp>) {
+        let initial_id = self.initial.id;
+        let current_id = self.preview.id;
+        if !keep_current && current_id != initial_id {
+            cx.drop_image(self.preview, None);
+        }
+        for (_, _, snapshot) in self.history {
+            if snapshot.id != initial_id && (!keep_current || snapshot.id != current_id) {
+                cx.drop_image(snapshot, None);
+            }
+        }
     }
 
     fn stroke(&self) -> u32 {
@@ -332,7 +382,8 @@ impl LumenApp {
     }
 
     pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        if self.editor.take().is_some() {
+        if let Some(editor) = self.editor.take() {
+            editor.release_transient_images(false, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -343,13 +394,19 @@ impl LumenApp {
             return;
         };
         if !editor.dirty {
+            editor.release_transient_images(false, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
+            editor.release_transient_images(false, cx);
             return;
         };
+        let edited_image = editor.preview.clone();
+        let edited_width = editor.width;
+        let edited_height = editor.height;
+        editor.release_transient_images(true, cx);
         let format_label = self
             .displayed
             .as_ref()
@@ -361,17 +418,24 @@ impl LumenApp {
             .map(|displayed| displayed.file_size)
             .unwrap_or(0);
         self.edited_paths.insert(path.clone());
+        let mut old_displayed_image = None;
+        let mut old_displayed_preview = None;
         if let Some(displayed) = self.displayed.as_mut() {
             displayed.path = path.clone();
-            displayed.image = editor.preview.clone();
-            displayed.preview = None;
-            displayed.width = editor.width;
-            displayed.height = editor.height;
+            if displayed.image.id != edited_image.id {
+                old_displayed_image =
+                    Some(std::mem::replace(&mut displayed.image, edited_image.clone()));
+            } else {
+                displayed.image = edited_image.clone();
+            }
+            old_displayed_preview = displayed.preview.take();
+            displayed.width = edited_width;
+            displayed.height = edited_height;
             displayed.downsampled_from = None;
             displayed.file_size = file_size;
             displayed.edited = true;
         }
-        self.tile_cache.borrow_mut().entries.clear();
+        self.clear_tile_cache(cx);
         self.drag = None;
         self.cancel_zoom_animation();
         self.dismiss_zoom_menu(cx);
@@ -380,16 +444,22 @@ impl LumenApp {
         self.menu_open = false;
         self.cache_insert(
             path.clone(),
-            editor.preview.clone(),
+            edited_image.clone(),
             None,
-            editor.width,
-            editor.height,
+            edited_width,
+            edited_height,
             None,
             format_label,
             file_size,
             cx,
         );
-        self.request_display_preview(path, editor.preview.clone(), cx);
+        if let Some(old) = old_displayed_image {
+            cx.drop_image(old, None);
+        }
+        if let Some(old) = old_displayed_preview {
+            cx.drop_image(old, None);
+        }
+        self.request_display_preview(path, edited_image, cx);
         self.ensure_visible_thumbs(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -454,9 +524,9 @@ impl LumenApp {
             return;
         };
         if clockwise {
-            editor.apply_transform(edit::rotate_90_cw);
+            editor.apply_transform(edit::rotate_90_cw, cx);
         } else {
-            editor.apply_transform(edit::rotate_90_ccw);
+            editor.apply_transform(edit::rotate_90_ccw, cx);
         }
         self.refocus_editor(window, cx);
         cx.notify();
@@ -472,9 +542,9 @@ impl LumenApp {
             return;
         };
         if horizontal {
-            editor.apply_transform(edit::flip_horizontal);
+            editor.apply_transform(edit::flip_horizontal, cx);
         } else {
-            editor.apply_transform(edit::flip_vertical);
+            editor.apply_transform(edit::flip_vertical, cx);
         }
         self.refocus_editor(window, cx);
         cx.notify();
@@ -482,7 +552,7 @@ impl LumenApp {
 
     fn editor_undo(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         if let Some(editor) = self.editor.as_mut() {
-            editor.undo();
+            editor.undo(cx);
         }
         self.refocus_editor(window, cx);
         cx.notify();
@@ -490,7 +560,7 @@ impl LumenApp {
 
     fn editor_reset(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         if let Some(editor) = self.editor.as_mut() {
-            editor.reset();
+            editor.reset(cx);
         }
         self.refocus_editor(window, cx);
         cx.notify();
@@ -572,18 +642,21 @@ impl LumenApp {
                         editor.error = None;
                         let x0 = ix.round() as i32 - (patch_width / 2) as i32;
                         let y0 = iy.round() as i32 - (patch_height / 2) as i32;
-                        editor.apply_draw(|buf, width, height| {
-                            let _ = edit::composite_rgba(
-                                buf,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                patch_width,
-                                patch_height,
-                                &patch,
-                            );
-                        });
+                        editor.apply_draw(
+                            |buf, width, height| {
+                                let _ = edit::composite_rgba(
+                                    buf,
+                                    width,
+                                    height,
+                                    x0,
+                                    y0,
+                                    patch_width,
+                                    patch_height,
+                                    &patch,
+                                );
+                            },
+                            cx,
+                        );
                     }
                 }
                 Err(err) => {
@@ -661,9 +734,10 @@ impl LumenApp {
                     && rect.width >= 2
                     && rect.height >= 2
                 {
-                    editor.apply_transform(|width, height, bytes| {
-                        edit::crop(width, height, bytes, rect)
-                    });
+                    editor.apply_transform(
+                        |width, height, bytes| edit::crop(width, height, bytes, rect),
+                        cx,
+                    );
                 }
             }
             EditTool::Mosaic => {
@@ -673,9 +747,10 @@ impl LumenApp {
                     && rect.height >= 4
                 {
                     let block = (editor.width.min(editor.height) / 70).clamp(6, 40);
-                    editor.apply_draw(|buf, width, height| {
-                        edit::mosaic(buf, width, height, rect, block)
-                    });
+                    editor.apply_draw(
+                        |buf, width, height| edit::mosaic(buf, width, height, rect, block),
+                        cx,
+                    );
                 }
             }
             EditTool::Rect => {
@@ -686,9 +761,12 @@ impl LumenApp {
                 {
                     let thickness = editor.stroke();
                     let color = editor.color();
-                    editor.apply_draw(|buf, width, height| {
-                        edit::draw_rect_outline(buf, width, height, rect, thickness, color)
-                    });
+                    editor.apply_draw(
+                        |buf, width, height| {
+                            edit::draw_rect_outline(buf, width, height, rect, thickness, color)
+                        },
+                        cx,
+                    );
                 }
             }
             EditTool::Ellipse => {
@@ -699,18 +777,32 @@ impl LumenApp {
                 {
                     let thickness = editor.stroke();
                     let color = editor.color();
-                    editor.apply_draw(|buf, width, height| {
-                        edit::draw_ellipse_outline(buf, width, height, rect, thickness, color)
-                    });
+                    editor.apply_draw(
+                        |buf, width, height| {
+                            edit::draw_ellipse_outline(buf, width, height, rect, thickness, color)
+                        },
+                        cx,
+                    );
                 }
             }
             EditTool::Arrow => {
                 if (x1 - x0).hypot(y1 - y0) >= 3.0 {
                     let thickness = editor.stroke();
                     let color = editor.color();
-                    editor.apply_draw(|buf, width, height| {
-                        edit::draw_arrow(buf, width, height, (x0, y0), (x1, y1), thickness, color)
-                    });
+                    editor.apply_draw(
+                        |buf, width, height| {
+                            edit::draw_arrow(
+                                buf,
+                                width,
+                                height,
+                                (x0, y0),
+                                (x1, y1),
+                                thickness,
+                                color,
+                            )
+                        },
+                        cx,
+                    );
                 }
             }
             EditTool::None | EditTool::Text => {}
