@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use gpui::{Bounds, Pixels, Window};
 
 #[cfg(windows)]
 pub fn copy_image_to_clipboard(dib: &[u8], png: &[u8]) -> Result<()> {
@@ -326,4 +327,263 @@ pub fn render_text_patch(
     _color: [u8; 3],
 ) -> Result<(u32, u32, Vec<u8>)> {
     anyhow::bail!("仅支持 Windows")
+}
+
+pub fn set_sticker_topmost(window: &Window, pinned: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        let insert_after = if pinned {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, pinned);
+    }
+}
+
+pub fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+            WS_SYSMENU, WS_THICKFRAME,
+        };
+        let hwnd = window_hwnd(window)?;
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let old_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let old_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let remove = (WS_THICKFRAME.0
+                | WS_MAXIMIZEBOX.0
+                | WS_MINIMIZEBOX.0
+                | WS_SYSMENU.0
+                | WS_CAPTION.0) as isize;
+            let style = (old_style & !remove) | WS_POPUP.0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                old_ex_style | WS_EX_TOOLWINDOW.0 as isize,
+            );
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let nonclient = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &nonclient as *const _ as _,
+                std::mem::size_of_val(&nonclient) as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            Some((old_style, old_ex_style))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+pub fn leave_sticker_chrome(window: &Window, saved: Option<(isize, isize)>) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DEFAULT, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SetWindowLongPtrW, SetWindowPos,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let corner = DWMWCP_DEFAULT;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let nonclient = DWMNCRP_ENABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &nonclient as *const _ as _,
+                std::mem::size_of_val(&nonclient) as u32,
+            );
+            if let Some((style, ex_style)) = saved {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, saved);
+    }
+}
+
+#[cfg(windows)]
+fn window_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(windows::Win32::Foundation::HWND(
+            handle.hwnd.get() as *mut core::ffi::c_void
+        )),
+        _ => None,
+    }
+}
+
+/// Resizes and moves the window so its client area matches `bounds` (logical
+/// pixels), keeping non-client offsets and DPI in sync.
+pub fn set_window_client_bounds(window: &mut Window, bounds: Bounds<Pixels>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowInfo, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+            ShowWindow, WINDOWINFO,
+        };
+        let Some(hwnd) = window_hwnd(window) else {
+            window.resize(bounds.size);
+            return false;
+        };
+        let scale = window.scale_factor();
+        if scale <= 0.0 {
+            return false;
+        }
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowInfo(hwnd, &mut info).is_err() {
+                return false;
+            }
+            let frame_left = info.rcClient.left - info.rcWindow.left;
+            let frame_top = info.rcClient.top - info.rcWindow.top;
+            let frame_right = info.rcWindow.right - info.rcClient.right;
+            let frame_bottom = info.rcWindow.bottom - info.rcClient.bottom;
+            let left = (f32::from(bounds.origin.x) * scale).round() as i32;
+            let top = (f32::from(bounds.origin.y) * scale).round() as i32;
+            let width = (f32::from(bounds.size.width) * scale).round() as i32;
+            let height = (f32::from(bounds.size.height) * scale).round() as i32;
+            let outer_x = left - frame_left;
+            let outer_y = top - frame_top;
+            let outer_w = (width + frame_left + frame_right).max(1);
+            let outer_h = (height + frame_top + frame_bottom).max(1);
+            // WM_SIZE/WM_MOVE callbacks cannot re-enter GPUI while the window is
+            // borrowed, so callers refresh the viewport via `Window::bounds_changed`.
+            SetWindowPos(
+                hwnd,
+                None,
+                outer_x,
+                outer_y,
+                outer_w,
+                outer_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_ok()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.resize(bounds.size);
+        false
+    }
+}
+
+pub fn begin_window_move(window: &Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN};
+        let Some(hwnd) = window_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCAPTION as usize),
+                LPARAM(0),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.start_window_move();
+    }
+}
+
+pub fn close_window(window: &mut Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        if let Some(hwnd) = window_hwnd(window) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+    }
+    window.remove_window();
 }

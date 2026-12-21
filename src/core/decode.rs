@@ -12,7 +12,7 @@ use image::{
     imageops::FilterType,
 };
 
-use super::formats;
+use super::{formats, resample};
 
 /// Images above this many pixels are decoded downscaled to keep memory bounded.
 pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
@@ -307,9 +307,7 @@ fn collect_animation(frames: Frames<'_>) -> Result<Option<Animation>> {
         }
         total_bytes += frame_bytes;
         let mut bgra = buffer.into_raw();
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
+        resample::swap_red_blue(&mut bgra);
         collected.push(AnimationFrame {
             image: RasterImage {
                 width,
@@ -413,9 +411,7 @@ fn decode_still_with_format_fit(
     }
 
     let mut rgba = image.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    resample::swap_red_blue(&mut rgba);
     let (width, height) = rgba.dimensions();
     Ok(RasterImage {
         width,
@@ -456,9 +452,7 @@ fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
         }
     }
     let mut rgba = image.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    resample::swap_red_blue(&mut rgba);
     let (width, height) = rgba.dimensions();
     Ok(RasterImage {
         width,
@@ -560,7 +554,7 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
     let mut downsampled_from = None;
     if let Some((max_width, max_height)) = fit {
         let (target_width, target_height) =
-            fit_dimensions(oriented_width, oriented_height, max_width, max_height);
+            resample::fit_dimensions(oriented_width, oriented_height, max_width, max_height);
         if (target_width, target_height) != (oriented_width, oriented_height) {
             chosen_scale = SCALES_SMALLEST_FIRST.into_iter().find(|scale| {
                 decoder.scaled_dimensions(*scale).is_some_and(|(w, h)| {
@@ -620,9 +614,7 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
         PixelLayout::Bgra => buffer,
         PixelLayout::Rgba => {
             let mut buffer = buffer;
-            for pixel in buffer.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
+            resample::swap_red_blue(&mut buffer);
             buffer
         }
         PixelLayout::Rgb => {
@@ -661,25 +653,11 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
     })
 }
 
-fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
-    if width == 0 || height == 0 {
-        return (1, 1);
-    }
-    let scale = (max_width as f64 / width as f64)
-        .min(max_height as f64 / height as f64)
-        .min(1.0);
-    let target_width = ((width as f64 * scale).round() as u32).max(1);
-    let target_height = ((height as f64 * scale).round() as u32).max(1);
-    (target_width, target_height)
-}
-
 fn frame_to_raster(frame: Frame) -> Result<RasterImage> {
     let buffer = frame.into_buffer();
     let (width, height) = buffer.dimensions();
     let mut bgra = buffer.into_raw();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    resample::swap_red_blue(&mut bgra);
     Ok(RasterImage {
         width,
         height,

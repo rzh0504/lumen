@@ -1,5 +1,12 @@
 use anyhow::{Result, bail};
 
+/// Swaps red and blue channels of a 4-byte-per-pixel buffer in place.
+pub fn swap_red_blue(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+}
+
 pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return (1, 1);
@@ -126,6 +133,9 @@ mod tests {
         assert_eq!(fit_dimensions(6000, 4000, 2560, 2560), (2560, 1707));
         assert_eq!(fit_dimensions(4000, 6000, 2560, 2560), (1707, 2560));
         assert_eq!(fit_dimensions(100, 80, 2560, 2560), (100, 80));
+        assert_eq!(fit_dimensions(4032, 3024, 144, 96), (128, 96));
+        assert_eq!(fit_dimensions(3024, 4032, 144, 96), (72, 96));
+        assert_eq!(fit_dimensions(32, 32, 144, 96), (32, 32));
     }
 
     #[test]

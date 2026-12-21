@@ -5,19 +5,17 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, Entity, Focusable,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Stateful, Window, canvas, div, point, prelude::*, px, quad, rgb, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Stateful, Window,
+    div, prelude::*, px, rgb,
 };
 use lumen::core::encode::{self, EncodeOptions, FillColor, OutputFormat, PngCompression};
 use lumen::core::fileops;
 
 use super::dialogs::dialog_button;
 use super::text_input::TextInput;
-use super::{LumenApp, display_name, format_bytes};
+use super::{ClickHandler, LumenApp, display_name, format_bytes};
 use crate::theme::*;
-
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveTab {
@@ -572,7 +570,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                         .text_color(rgb(palette().text))
                         .child("另存为"),
                 )
-                .child(segmented("save-tab", tab_options)),
+                .child(super::segmented("save-tab", 24.0, tab_options)),
         )
         .child(form_row(
             "文件名",
@@ -631,7 +629,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
         ))
         .child(form_row(
             "格式",
-            div().flex().child(segmented("save-format", format_options)),
+            div().flex().child(super::segmented("save-format", 24.0, format_options)),
         ));
 
     if edited && tab == SaveTab::Simple {
@@ -647,78 +645,17 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
     if format.supports_quality() {
         let fraction = (quality as f32 - 1.0) / 99.0;
         let bounds_slot = quality_bounds.clone();
-        let slider = div()
-            .id("save-quality-slider")
-            .flex_1()
-            .min_w(px(120.))
-            .h(px(22.))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.begin_save_dialog_quality_drag(f32::from(event.position.x), cx);
-                }),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        *bounds_slot.borrow_mut() = Some(bounds);
-                    },
-                    move |bounds, _, window, _| {
-                        let width = f32::from(bounds.size.width);
-                        let height = f32::from(bounds.size.height);
-                        let left = f32::from(bounds.origin.x);
-                        let top = f32::from(bounds.origin.y);
-                        let inset = 7.0;
-                        let usable = (width - inset * 2.0).max(0.0);
-                        let track_height = 4.0;
-                        let track_y = top + (height - track_height) / 2.0;
-                        let transparent = rgb(0x000000).opacity(0.0);
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(px(left + inset), px(track_y)),
-                                size: size(px(usable), px(track_height)),
-                            },
-                            Corners::all(px(2.)),
-                            rgb(palette().slider_track),
-                            Edges::all(px(0.)),
-                            transparent,
-                            BorderStyle::Solid,
-                        ));
-                        let knob_x = left + inset + usable * fraction;
-                        let filled = (knob_x - (left + inset)).max(0.0);
-                        if filled > 0.5 {
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(left + inset), px(track_y)),
-                                    size: size(px(filled), px(track_height)),
-                                },
-                                Corners::all(px(2.)),
-                                rgb(palette().accent),
-                                Edges::all(px(0.)),
-                                transparent,
-                                BorderStyle::Solid,
-                            ));
-                        }
-                        let knob = 14.0;
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(
-                                    px(knob_x - knob / 2.0),
-                                    px(top + (height - knob) / 2.0),
-                                ),
-                                size: size(px(knob), px(knob)),
-                            },
-                            Corners::all(px(knob / 2.0)),
-                            rgb(palette().slider_knob),
-                            Edges::all(px(0.)),
-                            transparent,
-                            BorderStyle::Solid,
-                        ));
-                    },
-                )
-                .size_full(),
-            );
+        let slider = super::slider_widget(
+            "save-quality-slider",
+            fraction,
+            bounds_slot,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                this.begin_save_dialog_quality_drag(f32::from(event.position.x), cx);
+            }),
+        )
+        .flex_1()
+        .min_w(px(120.))
+        .h(px(22.));
         body = body.child(form_row(
             "质量",
             div()
@@ -765,7 +702,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                     .collect();
             body = body.child(form_row(
                 "PNG 压缩",
-                div().flex().child(segmented("save-png", options)),
+                div().flex().child(super::segmented("save-png", 24.0, options)),
             ));
         }
         if format.uses_fill() {
@@ -792,7 +729,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                 .collect();
             body = body.child(form_row(
                 "透明填充",
-                div().flex().child(segmented("save-fill", options)),
+                div().flex().child(super::segmented("save-fill", 24.0, options)),
             ));
         }
         body = body.child(form_row(
@@ -941,45 +878,6 @@ fn note_line(text: String) -> gpui::Div {
         .text_size(px(12.))
         .text_color(rgb(palette().text_muted))
         .child(text)
-}
-
-fn segmented(id_prefix: &'static str, options: Vec<(&'static str, bool, ClickHandler)>) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(4.))
-        .bg(rgb(palette().control_bg))
-        .border_1()
-        .border_color(rgb(palette().border))
-        .children(
-            options
-                .into_iter()
-                .enumerate()
-                .map(|(index, (label, selected, on_click))| {
-                    div()
-                        .id((id_prefix, index))
-                        .h(px(24.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(rgb(if selected {
-                            palette().text
-                        } else {
-                            palette().text_secondary
-                        }))
-                        .when(selected, |element| element.bg(rgb(palette().surface_active)))
-                        .when(!selected, |element| {
-                            element.hover(|style| style.bg(rgb(palette().item_hover)))
-                        })
-                        .on_click(on_click)
-                        .child(label)
-                }),
-        )
 }
 
 fn small_button(

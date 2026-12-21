@@ -28,6 +28,10 @@ use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
 use lumen::core::{fileops, formats, resample, scan};
 
 use crate::assets::*;
+use crate::platform::{
+    begin_window_move, close_window, enter_sticker_chrome, leave_sticker_chrome,
+    set_sticker_topmost, set_window_client_bounds,
+};
 use crate::single_instance::InstanceServer;
 use crate::theme::*;
 
@@ -134,16 +138,6 @@ struct CacheEntry {
     file_size: u64,
     bytes: usize,
     last_used: u64,
-}
-
-struct CachedImage {
-    image: Arc<RenderImage>,
-    preview: Option<Arc<RenderImage>>,
-    width: u32,
-    height: u32,
-    downsampled_from: Option<(u32, u32)>,
-    format_label: String,
-    file_size: u64,
 }
 
 struct DragState {
@@ -2182,12 +2176,12 @@ impl LumenApp {
             || (index + 1 < self.entries.len() && self.entries[index + 1] == path)
     }
 
-    fn cache_get(&mut self, path: &Path) -> Option<CachedImage> {
+    fn cache_get(&mut self, path: &Path) -> Option<LoadedImage> {
         self.cache_tick += 1;
         let tick = self.cache_tick;
         let entry = self.cache.get_mut(path)?;
         entry.last_used = tick;
-        Some(CachedImage {
+        Some(LoadedImage {
             image: entry.image.clone(),
             preview: entry.preview.clone(),
             width: entry.width,
@@ -4345,72 +4339,14 @@ impl LumenApp {
             / (SLIDER_MAX_SCALE / SLIDER_MIN_SCALE).ln())
         .clamp(0.0, 1.0);
         let bounds_slot = self.slider_bounds.clone();
-        div()
-            .id("zoom-slider")
-            .w(px(SLIDER_WIDTH))
-            .h(px(SLIDER_HEIGHT))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_slider_mouse_down))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        *bounds_slot.borrow_mut() = Some(bounds);
-                    },
-                    move |bounds, _, window, _| {
-                        let width = f32::from(bounds.size.width);
-                        let height = f32::from(bounds.size.height);
-                        let left = f32::from(bounds.origin.x);
-                        let top = f32::from(bounds.origin.y);
-                        let inset = 7.0;
-                        let usable = (width - inset * 2.0).max(0.0);
-                        let track_height = 4.0;
-                        let track_y = top + (height - track_height) / 2.0;
-                        let transparent = rgb(0x000000).opacity(0.0);
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(px(left + inset), px(track_y)),
-                                size: size(px(usable), px(track_height)),
-                            },
-                            Corners::all(px(2.)),
-                            rgb(palette().slider_track),
-                            Edges::all(px(0.)),
-                            transparent,
-                            BorderStyle::Solid,
-                        ));
-                        let knob_x = left + inset + usable * fraction;
-                        let filled = (knob_x - (left + inset)).max(0.0);
-                        if filled > 0.5 {
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(left + inset), px(track_y)),
-                                    size: size(px(filled), px(track_height)),
-                                },
-                                Corners::all(px(2.)),
-                                rgb(palette().accent),
-                                Edges::all(px(0.)),
-                                transparent,
-                                BorderStyle::Solid,
-                            ));
-                        }
-                        let knob = 14.0;
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(
-                                    px(knob_x - knob / 2.0),
-                                    px(top + (height - knob) / 2.0),
-                                ),
-                                size: size(px(knob), px(knob)),
-                            },
-                            Corners::all(px(knob / 2.0)),
-                            rgb(palette().slider_knob),
-                            Edges::all(px(0.)),
-                            transparent,
-                            BorderStyle::Solid,
-                        ));
-                    },
-                )
-                .size_full(),
-            )
+        slider_widget(
+            "zoom-slider",
+            fraction,
+            bounds_slot,
+            cx.listener(Self::on_slider_mouse_down),
+        )
+        .w(px(SLIDER_WIDTH))
+        .h(px(SLIDER_HEIGHT))
     }
 
     fn render_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -5160,266 +5096,124 @@ fn sticker_scale_limits(image: SizeF, pixel_scale: f32) -> (f32, f32) {
     (min_scale, max_scale)
 }
 
-fn set_sticker_topmost(window: &Window, pinned: bool) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-        };
-        let Some(hwnd) = window_hwnd(window) else {
-            return;
-        };
-        let insert_after = if pinned {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(insert_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, pinned);
-    }
-}
-
-fn enter_sticker_chrome(window: &Window) -> Option<(isize, isize)> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-            ShowWindow, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-            WS_SYSMENU, WS_THICKFRAME,
-        };
-        let hwnd = window_hwnd(window)?;
-        unsafe {
-            if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let old_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let old_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let remove = (WS_THICKFRAME.0
-                | WS_MAXIMIZEBOX.0
-                | WS_MINIMIZEBOX.0
-                | WS_SYSMENU.0
-                | WS_CAPTION.0) as isize;
-            let style = (old_style & !remove) | WS_POPUP.0 as isize;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-            SetWindowLongPtrW(
-                hwnd,
-                GWL_EXSTYLE,
-                old_ex_style | WS_EX_TOOLWINDOW.0 as isize,
-            );
-            let corner = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as _,
-                std::mem::size_of_val(&corner) as u32,
-            );
-            let nonclient = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &nonclient as *const _ as _,
-                std::mem::size_of_val(&nonclient) as u32,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
-            Some((old_style, old_ex_style))
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = window;
-        None
-    }
-}
-
-fn leave_sticker_chrome(window: &Window, saved: Option<(isize, isize)>) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Graphics::Dwm::{
-            DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DEFAULT, DwmSetWindowAttribute,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SetWindowLongPtrW, SetWindowPos,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        };
-        let Some(hwnd) = window_hwnd(window) else {
-            return;
-        };
-        unsafe {
-            let corner = DWMWCP_DEFAULT;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as _,
-                std::mem::size_of_val(&corner) as u32,
-            );
-            let nonclient = DWMNCRP_ENABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &nonclient as *const _ as _,
-                std::mem::size_of_val(&nonclient) as u32,
-            );
-            if let Some((style, ex_style)) = saved {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, saved);
-    }
-}
-
-#[cfg(windows)]
-fn window_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(windows::Win32::Foundation::HWND(
-            handle.hwnd.get() as *mut core::ffi::c_void
-        )),
-        _ => None,
-    }
-}
-
-/// Resizes and moves the window so its client area matches `bounds` (logical
-/// pixels), keeping non-client offsets and DPI in sync.
-fn set_window_client_bounds(window: &mut Window, bounds: Bounds<Pixels>) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowInfo, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-            ShowWindow, WINDOWINFO,
-        };
-        let Some(hwnd) = window_hwnd(window) else {
-            window.resize(bounds.size);
-            return false;
-        };
-        let scale = window.scale_factor();
-        if scale <= 0.0 {
-            return false;
-        }
-        unsafe {
-            if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let mut info = WINDOWINFO {
-                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
-                ..Default::default()
-            };
-            if GetWindowInfo(hwnd, &mut info).is_err() {
-                return false;
-            }
-            let frame_left = info.rcClient.left - info.rcWindow.left;
-            let frame_top = info.rcClient.top - info.rcWindow.top;
-            let frame_right = info.rcWindow.right - info.rcClient.right;
-            let frame_bottom = info.rcWindow.bottom - info.rcClient.bottom;
-            let left = (f32::from(bounds.origin.x) * scale).round() as i32;
-            let top = (f32::from(bounds.origin.y) * scale).round() as i32;
-            let width = (f32::from(bounds.size.width) * scale).round() as i32;
-            let height = (f32::from(bounds.size.height) * scale).round() as i32;
-            let outer_x = left - frame_left;
-            let outer_y = top - frame_top;
-            let outer_w = (width + frame_left + frame_right).max(1);
-            let outer_h = (height + frame_top + frame_bottom).max(1);
-            // WM_SIZE/WM_MOVE callbacks cannot re-enter GPUI while the window is
-            // borrowed, so callers refresh the viewport via `Window::bounds_changed`.
-            SetWindowPos(
-                hwnd,
-                None,
-                outer_x,
-                outer_y,
-                outer_w,
-                outer_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .is_ok()
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        window.resize(bounds.size);
-        false
-    }
-}
-
-fn begin_window_move(window: &Window) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN};
-        let Some(hwnd) = window_hwnd(window) else {
-            return;
-        };
-        unsafe {
-            let _ = ReleaseCapture();
-            let _ = PostMessageW(
-                Some(hwnd),
-                WM_NCLBUTTONDOWN,
-                WPARAM(HTCAPTION as usize),
-                LPARAM(0),
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        window.start_window_move();
-    }
-}
-
-fn close_window(window: &mut Window) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        if let Some(hwnd) = window_hwnd(window) {
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            return;
-        }
-    }
-    window.remove_window();
-}
-
 // ----- widgets -----
+
+pub(super) type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+pub(super) fn slider_widget(
+    id: &'static str,
+    fraction: f32,
+    bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                },
+                move |bounds, _, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    let height = f32::from(bounds.size.height);
+                    let left = f32::from(bounds.origin.x);
+                    let top = f32::from(bounds.origin.y);
+                    let inset = 7.0;
+                    let usable = (width - inset * 2.0).max(0.0);
+                    let track_height = 4.0;
+                    let track_y = top + (height - track_height) / 2.0;
+                    let transparent = rgb(0x000000).opacity(0.0);
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(left + inset), px(track_y)),
+                            size: size(px(usable), px(track_height)),
+                        },
+                        Corners::all(px(2.)),
+                        rgb(palette().slider_track),
+                        Edges::all(px(0.)),
+                        transparent,
+                        BorderStyle::Solid,
+                    ));
+                    let knob_x = left + inset + usable * fraction;
+                    let filled = (knob_x - (left + inset)).max(0.0);
+                    if filled > 0.5 {
+                        window.paint_quad(quad(
+                            Bounds {
+                                origin: point(px(left + inset), px(track_y)),
+                                size: size(px(filled), px(track_height)),
+                            },
+                            Corners::all(px(2.)),
+                            rgb(palette().accent),
+                            Edges::all(px(0.)),
+                            transparent,
+                            BorderStyle::Solid,
+                        ));
+                    }
+                    let knob = 14.0;
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(
+                                px(knob_x - knob / 2.0),
+                                px(top + (height - knob) / 2.0),
+                            ),
+                            size: size(px(knob), px(knob)),
+                        },
+                        Corners::all(px(knob / 2.0)),
+                        rgb(palette().slider_knob),
+                        Edges::all(px(0.)),
+                        transparent,
+                        BorderStyle::Solid,
+                    ));
+                },
+            )
+            .size_full(),
+        )
+}
+
+pub(super) fn segmented(
+    id_prefix: &'static str,
+    item_height: f32,
+    options: Vec<(&'static str, bool, ClickHandler)>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(palette().control_bg))
+        .border_1()
+        .border_color(rgb(palette().border))
+        .children(
+            options
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, selected, on_click))| {
+                    div()
+                        .id((id_prefix, index))
+                        .h(px(item_height))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(rgb(if selected {
+                            palette().text
+                        } else {
+                            palette().text_secondary
+                        }))
+                        .when(selected, |el| el.bg(rgb(palette().surface_active)))
+                        .when(!selected, |el| {
+                            el.hover(|style| style.bg(rgb(palette().item_hover)))
+                        })
+                        .on_click(on_click)
+                        .child(label)
+                }),
+        )
+}
 
 fn icon_button(
     id: &'static str,
@@ -5966,27 +5760,19 @@ fn display_name(path: &Path) -> String {
 }
 
 fn format_label(path: &Path) -> String {
-    match path
+    let Some(extension) = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
+    else {
+        return "未知".into();
+    };
+    if let Some(format) = formats::all_formats()
+        .find(|format| format.extensions.iter().any(|ext| *ext == extension))
     {
-        Some("jpg" | "jpeg") => "JPEG".into(),
-        Some("png") => "PNG".into(),
-        Some("webp") => "WebP".into(),
-        Some("gif") => "GIF".into(),
-        Some("bmp") => "BMP".into(),
-        Some("ico") => "ICO".into(),
-        Some("cur") => "CUR".into(),
-        Some("tif" | "tiff") => "TIFF".into(),
-        Some("pbm" | "pgm" | "ppm" | "pnm") => "Netpbm".into(),
-        Some("hdr") => "HDR".into(),
-        Some("svg") => "SVG".into(),
-        Some("webm") => "WebM".into(),
-        Some(other) => other.to_ascii_uppercase(),
-        None => "未知".into(),
+        return format.label.to_string();
     }
+    extension.to_ascii_uppercase()
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {

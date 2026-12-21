@@ -2,6 +2,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use super::resample;
+
 const BITMAPINFOHEADER_SIZE: usize = 40;
 
 fn check_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<usize> {
@@ -15,9 +17,7 @@ fn check_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<usize> {
 fn bgra_to_rgba(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     check_bgra(width, height, bgra)?;
     let mut rgba = bgra.to_vec();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    resample::swap_red_blue(&mut rgba);
     Ok(rgba)
 }
 

@@ -1,15 +1,12 @@
 use gpui::{
-    App, ClickEvent, Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
-    rgb, svg,
+    ClickEvent, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb, svg,
 };
 use lumen::core::settings::{CanvasColor, DefaultZoom, InteractionQuality};
 use lumen::core::formats;
 
-use super::{LumenApp, SettingsSection, format_bytes};
+use super::{ClickHandler, LumenApp, SettingsSection, format_bytes};
 use crate::assets::*;
 use crate::theme::*;
-
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 fn click(
     cx: &Context<LumenApp>,
@@ -288,7 +285,7 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(group(vec![row(
             "查看图片时的背景色",
             "衬托图片画面的底色，不影响界面主题",
-            segmented("set-canvas", canvas_options),
+            super::segmented("set-canvas", 26.0, canvas_options),
         )]))
         .child(section_label("窗口"))
         .child(group(vec![row(
@@ -385,7 +382,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             row(
                 "打开图片时的默认缩放",
                 "切换图片时使用适应窗口或 100% 实际大小",
-                segmented("set-default-zoom", zoom_options),
+                super::segmented("set-default-zoom", 26.0, zoom_options),
             ),
             row(
                 "适应窗口时允许放大超过 100%",
@@ -412,7 +409,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             row(
                 "拖动与缩放画质",
                 "超大图放大后：自动在拖动/缩放时使用预览层、停下后恢复高清瓦片；高画质始终高清；流畅始终使用预览层",
-                segmented("set-interaction-quality", quality_options),
+                super::segmented("set-interaction-quality", 26.0, quality_options),
             ),
         ]))
         .child(section_label("加载"))
@@ -473,7 +470,7 @@ fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(group(vec![row(
             "解码缓存上限",
             "保留已解码图片的内存预算，动图按帧数计入；超出后按最近使用顺序淘汰",
-            segmented("set-cache-budget", cache_options),
+            super::segmented("set-cache-budget", 26.0, cache_options),
         )]))
         .child(section_label("缩略图"))
         .child(group(vec![row(
@@ -851,43 +848,6 @@ fn toggle(id: &'static str, on: bool, on_click: ClickHandler) -> Stateful<Div> {
                 } else {
                     palette().text_secondary
                 })),
-        )
-}
-
-fn segmented(id_prefix: &'static str, options: Vec<(&'static str, bool, ClickHandler)>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(4.))
-        .bg(rgb(palette().control_bg))
-        .border_1()
-        .border_color(rgb(palette().border))
-        .children(
-            options
-                .into_iter()
-                .enumerate()
-                .map(|(index, (label, selected, on_click))| {
-                    div()
-                        .id((id_prefix, index))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(rgb(if selected {
-                            palette().text
-                        } else {
-                            palette().text_secondary
-                        }))
-                        .when(selected, |el| el.bg(rgb(palette().surface_active)))
-                        .when(!selected, |el| el.hover(|style| style.bg(rgb(palette().item_hover))))
-                        .on_click(on_click)
-                        .child(label)
-                }),
         )
 }
 

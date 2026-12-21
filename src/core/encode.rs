@@ -3,6 +3,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use image::{ExtendedColorType, ImageEncoder};
 
+use super::resample;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutputFormat {
     Original,
@@ -182,9 +184,7 @@ fn pack_with_alpha(bgra: &[u8]) -> (Vec<u8>, ExtendedColorType) {
         (out, ExtendedColorType::Rgb8)
     } else {
         let mut out = bgra.to_vec();
-        for pixel in out.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
+        resample::swap_red_blue(&mut out);
         (out, ExtendedColorType::Rgba8)
     }
 }
