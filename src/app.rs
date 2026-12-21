@@ -4239,8 +4239,10 @@ impl LumenApp {
             .child(icon_button(
                 "bb-fullscreen",
                 ICON_FULLSCREEN,
-                cx.listener(|_, _: &ClickEvent, window, _cx| {
-                    window.toggle_fullscreen();
+                cx.listener(|this, _: &ClickEvent, window, _cx| {
+                    if !this.borderless && !this.borderless_pending && !this.modal_open() {
+                        window.toggle_fullscreen();
+                    }
                 }),
             ));
 
