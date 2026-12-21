@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Corners, CursorStyle, Div, Edges,
@@ -36,6 +37,7 @@ const EDIT_STROKES: [u32; 3] = [2, 4, 8];
 const EDIT_TEXT_SIZES: [u32; 3] = [22, 34, 52];
 const HISTORY_MAX_STEPS: usize = 12;
 const HISTORY_BYTE_BUDGET: usize = 128 * 1024 * 1024;
+static NEXT_EDITOR_SESSION: AtomicU64 = AtomicU64::new(1);
 
 const EDIT_TOOLS: [EditTool; 7] = [
     EditTool::None,
@@ -106,6 +108,8 @@ pub(super) struct Editor {
     canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     error: Option<String>,
     dirty: bool,
+    busy: bool,
+    session: u64,
 }
 
 impl Editor {
@@ -181,15 +185,82 @@ impl Editor {
 
     fn apply_transform(
         &mut self,
-        op: impl FnOnce(u32, u32, &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)>,
+        op: impl FnOnce(u32, u32, &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> + Send + 'static,
         cx: &mut Context<LumenApp>,
     ) {
-        let result = {
-            let Some(bytes) = self.preview.as_bytes(0) else {
-                return;
-            };
-            op(self.width, self.height, bytes)
-        };
+        if self.busy {
+            return;
+        }
+        let image = self.preview.clone();
+        let (width, height) = (self.width, self.height);
+        let session = self.session;
+        self.busy = true;
+        self.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(bytes) = image.as_bytes(0) else {
+                        return Err(anyhow::anyhow!("读取像素失败"));
+                    };
+                    op(width, height, bytes)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(editor) = this.editor.as_mut()
+                    && editor.session == session
+                {
+                    editor.finish_operation(result, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_draw(
+        &mut self,
+        draw: impl FnOnce(&mut [u8], u32, u32) + Send + 'static,
+        cx: &mut Context<LumenApp>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let image = self.preview.clone();
+        let (width, height) = (self.width, self.height);
+        let session = self.session;
+        self.busy = true;
+        self.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(bytes) = image.as_bytes(0) else {
+                        return Err(anyhow::anyhow!("读取像素失败"));
+                    };
+                    let mut buf = bytes.to_vec();
+                    draw(&mut buf, width, height);
+                    Ok((width, height, buf))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(editor) = this.editor.as_mut()
+                    && editor.session == session
+                {
+                    editor.finish_operation(result, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_operation(
+        &mut self,
+        result: anyhow::Result<(u32, u32, Vec<u8>)>,
+        cx: &mut Context<LumenApp>,
+    ) {
+        self.busy = false;
         match result {
             Ok((width, height, bgra)) => {
                 self.push_history(cx);
@@ -199,24 +270,6 @@ impl Editor {
                 }
             }
             Err(err) => self.error = Some(format!("{err:#}")),
-        }
-    }
-
-    fn apply_draw(
-        &mut self,
-        draw: impl FnOnce(&mut [u8], u32, u32),
-        cx: &mut Context<LumenApp>,
-    ) {
-        let Some(bytes) = self.preview.as_bytes(0) else {
-            return;
-        };
-        let mut buf = bytes.to_vec();
-        let (width, height) = (self.width, self.height);
-        draw(&mut buf, width, height);
-        self.push_history(cx);
-        self.error = None;
-        if !self.set_image(width, height, buf) {
-            self.pop_history_without_drop();
         }
     }
 
@@ -346,6 +399,8 @@ impl LumenApp {
             canvas_bounds: Rc::new(RefCell::new(None)),
             error: None,
             dirty: false,
+            busy: false,
+            session: NEXT_EDITOR_SESSION.fetch_add(1, Ordering::Relaxed),
         });
         if initial_tool == EditTool::Text {
             if let Some(input) = self.editor.as_ref().map(|editor| editor.text_input.clone()) {
@@ -379,6 +434,10 @@ impl LumenApp {
         let Some(editor) = self.editor.take() else {
             return;
         };
+        if editor.busy {
+            self.editor = Some(editor);
+            return;
+        }
         if !editor.dirty {
             editor.release_transient_images(false, cx);
             window.focus(&self.focus_handle, cx);
@@ -541,7 +600,9 @@ impl LumenApp {
     }
 
     fn editor_undo(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        if let Some(editor) = self.editor.as_mut() {
+        if let Some(editor) = self.editor.as_mut()
+            && !editor.busy
+        {
             editor.undo(cx);
         }
         self.refocus_editor(window, cx);
@@ -549,7 +610,9 @@ impl LumenApp {
     }
 
     fn editor_reset(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        if let Some(editor) = self.editor.as_mut() {
+        if let Some(editor) = self.editor.as_mut()
+            && !editor.busy
+        {
             editor.reset(cx);
         }
         self.refocus_editor(window, cx);
@@ -613,6 +676,9 @@ impl LumenApp {
             return;
         }
         let tool = editor.tool;
+        if editor.busy {
+            return;
+        }
         if tool == EditTool::Text {
             let text = editor.text_input.read(cx).text().trim().to_string();
             if text.is_empty() {
@@ -633,7 +699,7 @@ impl LumenApp {
                         let x0 = ix.round() as i32 - (patch_width / 2) as i32;
                         let y0 = iy.round() as i32 - (patch_height / 2) as i32;
                         editor.apply_draw(
-                            |buf, width, height| {
+                            move |buf, width, height| {
                                 let _ = edit::composite_rgba(
                                     buf,
                                     width,
@@ -714,6 +780,10 @@ impl LumenApp {
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if editor.busy {
+            editor.drag = None;
+            return;
+        }
         let Some(((x0, y0), (x1, y1))) = editor.drag.take() else {
             return;
         };
@@ -725,7 +795,7 @@ impl LumenApp {
                     && rect.height >= 2
                 {
                     editor.apply_transform(
-                        |width, height, bytes| edit::crop(width, height, bytes, rect),
+                        move |width, height, bytes| edit::crop(width, height, bytes, rect),
                         cx,
                     );
                 }
@@ -738,7 +808,7 @@ impl LumenApp {
                 {
                     let block = (editor.width.min(editor.height) / 70).clamp(6, 40);
                     editor.apply_draw(
-                        |buf, width, height| edit::mosaic(buf, width, height, rect, block),
+                        move |buf, width, height| edit::mosaic(buf, width, height, rect, block),
                         cx,
                     );
                 }
@@ -752,7 +822,7 @@ impl LumenApp {
                     let thickness = editor.stroke();
                     let color = editor.color();
                     editor.apply_draw(
-                        |buf, width, height| {
+                        move |buf, width, height| {
                             edit::draw_rect_outline(buf, width, height, rect, thickness, color)
                         },
                         cx,
@@ -768,7 +838,7 @@ impl LumenApp {
                     let thickness = editor.stroke();
                     let color = editor.color();
                     editor.apply_draw(
-                        |buf, width, height| {
+                        move |buf, width, height| {
                             edit::draw_ellipse_outline(buf, width, height, rect, thickness, color)
                         },
                         cx,
@@ -780,7 +850,7 @@ impl LumenApp {
                     let thickness = editor.stroke();
                     let color = editor.color();
                     editor.apply_draw(
-                        |buf, width, height| {
+                        move |buf, width, height| {
                             edit::draw_arrow(
                                 buf,
                                 width,
