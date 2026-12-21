@@ -37,7 +37,7 @@ mod imp {
         MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MFMediaType_Video,
-        MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
+        MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFStartup,
         MFVideoFormat_RGB32, MF_VERSION,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -47,24 +47,26 @@ mod imp {
     const MAX_WEBM_BYTES: usize = 256 * 1024 * 1024;
 
     pub fn decode_chunk(path: &Path, max_frames: usize) -> Result<WebmChunk> {
+        ensure_media_foundation()?;
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let result = decode_with_mf(path, max_frames);
+        let result = decode_inner(path, max_frames);
         if com_initialized {
             unsafe { CoUninitialize() };
         }
         result
     }
 
-    fn decode_with_mf(path: &Path, max_frames: usize) -> Result<WebmChunk> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_LITE)
-                .map_err(|err| anyhow::anyhow!("Media Foundation 初始化失败：{err}"))?;
+    fn ensure_media_foundation() -> Result<()> {
+        use std::sync::OnceLock;
+
+        static START: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        let outcome = START.get_or_init(|| unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|err| err.to_string())
+        });
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(err) => Err(anyhow::anyhow!("Media Foundation 初始化失败：{err}")),
         }
-        let result = decode_inner(path, max_frames);
-        unsafe {
-            let _ = MFShutdown();
-        }
-        result
     }
 
     fn decode_inner(path: &Path, max_frames: usize) -> Result<WebmChunk> {
@@ -141,6 +143,7 @@ mod imp {
             let mut total_bytes = 0usize;
             let mut reached_end = false;
             let mut last_timestamp: Option<i64> = None;
+            let mut last_delay_explicit = false;
             while frames.len() < max_frames {
                 let mut actual_stream = 0u32;
                 let mut flags = 0u32;
@@ -164,18 +167,28 @@ mod imp {
                     continue;
                 };
                 let mut frame_delay = delay_ms;
-                if let Ok(duration) = sample.GetSampleDuration()
-                    && duration > 0
-                {
+                let explicit_duration = sample
+                    .GetSampleDuration()
+                    .ok()
+                    .filter(|duration| *duration > 0);
+                if let Some(duration) = explicit_duration {
                     frame_delay = ((duration as u64 + 5_000) / 10_000).clamp(20, 1000) as u32;
                 } else if let Some(previous) = last_timestamp
                     && timestamp > previous
                 {
-                    frame_delay = (((timestamp - previous) as u64) / 10_000).clamp(20, 1000) as u32;
+                    // The timestamp gap is the previous frame's duration, not this one's.
+                    let inferred =
+                        (((timestamp - previous) as u64) / 10_000).clamp(20, 1000) as u32;
+                    if !last_delay_explicit
+                        && let Some((_, previous_delay)) = frames.last_mut()
+                    {
+                        *previous_delay = inferred;
+                    }
                 }
                 if timestamp >= 0 {
                     last_timestamp = Some(timestamp);
                 }
+                last_delay_explicit = explicit_duration.is_some();
                 let buffer = sample.ConvertToContiguousBuffer()?;
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut current_len = 0u32;
