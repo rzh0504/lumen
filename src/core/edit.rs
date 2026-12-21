@@ -116,12 +116,7 @@ pub fn flip_vertical(width: u32, height: u32, bgra: &[u8]) -> Result<(u32, u32, 
     Ok((width, height, out))
 }
 
-pub fn crop(
-    width: u32,
-    height: u32,
-    bgra: &[u8],
-    rect: EditRect,
-) -> Result<(u32, u32, Vec<u8>)> {
+pub fn crop(width: u32, height: u32, bgra: &[u8], rect: EditRect) -> Result<(u32, u32, Vec<u8>)> {
     check(width, height, bgra)?;
     if rect.width == 0
         || rect.height == 0
@@ -218,6 +213,23 @@ fn fill_rect(
     }
 }
 
+fn set_span(buf: &mut [u8], width: u32, height: u32, y: i32, x0: i32, x1: i32, color: [u8; 3]) {
+    if y < 0 || y >= height as i32 || x1 < x0 {
+        return;
+    }
+    let x0 = x0.max(0);
+    let x1 = x1.min(width as i32 - 1);
+    if x1 < x0 {
+        return;
+    }
+    let start = ((y as u32 * width + x0 as u32) * 4) as usize;
+    let count = (x1 - x0 + 1) as usize;
+    let pixel = [color[2], color[1], color[0], 255];
+    for chunk in buf[start..start + count * 4].as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&pixel);
+    }
+}
+
 fn stamp_circle(
     buf: &mut [u8],
     width: u32,
@@ -228,21 +240,40 @@ fn stamp_circle(
     color: [u8; 3],
 ) {
     if radius <= 0.5 {
-        set_pixel(buf, width, height, cx.round() as i32, cy.round() as i32, color);
+        set_pixel(
+            buf,
+            width,
+            height,
+            cx.round() as i32,
+            cy.round() as i32,
+            color,
+        );
         return;
     }
-    let x0 = (cx - radius).floor() as i32;
-    let x1 = (cx + radius).ceil() as i32;
     let y0 = (cy - radius).floor() as i32;
     let y1 = (cy + radius).ceil() as i32;
     let limit = radius * radius;
+    let inside = |x: i32, y: i32| {
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        dx * dx + dy * dy <= limit
+    };
     for y in y0..=y1 {
-        for x in x0..=x1 {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            if dx * dx + dy * dy <= limit {
-                set_pixel(buf, width, height, x, y, color);
-            }
+        let dy = y as f32 - cy;
+        if dy * dy > limit {
+            continue;
+        }
+        let half = (limit - dy * dy).max(0.0).sqrt();
+        let mut left = (cx - half).floor() as i32;
+        let mut right = (cx + half).ceil() as i32;
+        while left <= right && !inside(left, y) {
+            left += 1;
+        }
+        while right >= left && !inside(right, y) {
+            right -= 1;
+        }
+        if left <= right {
+            set_span(buf, width, height, y, left, right, color);
         }
     }
 }
@@ -256,23 +287,68 @@ pub fn draw_thick_line(
     thickness: u32,
     color: [u8; 3],
 ) {
+    if width == 0 || height == 0 {
+        return;
+    }
     let thickness = thickness.max(1) as f32;
     let radius = thickness / 2.0;
     let dx = to.0 - from.0;
     let dy = to.1 - from.1;
     let length = dx.hypot(dy);
     let steps = length.ceil().max(1.0) as usize;
-    for step in 0..=steps {
-        let t = step as f32 / steps as f32;
-        stamp_circle(
-            buf,
-            width,
-            height,
-            from.0 + dx * t,
-            from.1 + dy * t,
-            radius,
-            color,
-        );
+    if radius <= 0.5 {
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            set_pixel(
+                buf,
+                width,
+                height,
+                (from.0 + dx * t).round() as i32,
+                (from.1 + dy * t).round() as i32,
+                color,
+            );
+        }
+        return;
+    }
+    let length_sq = dx * dx + dy * dy;
+    if length_sq <= f32::EPSILON {
+        stamp_circle(buf, width, height, from.0, from.1, radius, color);
+        return;
+    }
+    let x0 = ((from.0.min(to.0) - radius).floor() as i32).max(0);
+    let x1 = ((from.0.max(to.0) + radius).ceil() as i32).min(width as i32 - 1);
+    let y0 = ((from.1.min(to.1) - radius).floor() as i32).max(0);
+    let y1 = ((from.1.max(to.1) + radius).ceil() as i32).min(height as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let limit = radius * radius;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let rel_x = x as f32 - from.0;
+            let rel_y = y as f32 - from.1;
+            let t = ((rel_x * dx + rel_y * dy) / length_sq).clamp(0.0, 1.0);
+            let base = (t * steps as f32).round() as isize;
+            let start = (base - 1).max(0) as usize;
+            let end = (base + 1).min(steps as isize) as usize;
+            let mut hit = false;
+            for step in start..=end {
+                let sample_t = step as f32 / steps as f32;
+                let sx = x as f32 - (from.0 + dx * sample_t);
+                let sy = y as f32 - (from.1 + dy * sample_t);
+                if sx * sx + sy * sy <= limit {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                let index = ((y as u32 * width + x as u32) * 4) as usize;
+                buf[index] = color[2];
+                buf[index + 1] = color[1];
+                buf[index + 2] = color[0];
+                buf[index + 3] = 255;
+            }
+        }
     }
 }
 
@@ -401,10 +477,15 @@ pub fn composite_rgba(
                 buf[dst..dst + 4].fill(0);
                 continue;
             }
-            for (channel, source) in [(0usize, patch[src + 2]), (1, patch[src + 1]), (2, patch[src])] {
-                let blended =
-                    (source as u32 * alpha + buf[dst + channel] as u32 * dst_weight + out_alpha / 2)
-                        / out_alpha;
+            for (channel, source) in [
+                (0usize, patch[src + 2]),
+                (1, patch[src + 1]),
+                (2, patch[src]),
+            ] {
+                let blended = (source as u32 * alpha
+                    + buf[dst + channel] as u32 * dst_weight
+                    + out_alpha / 2)
+                    / out_alpha;
                 buf[dst + channel] = blended.min(255) as u8;
             }
             buf[dst + 3] = out_alpha as u8;
@@ -419,12 +500,7 @@ mod tests {
 
     fn pixel(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let index = ((y * width + x) * 4) as usize;
-        [
-            buf[index],
-            buf[index + 1],
-            buf[index + 2],
-            buf[index + 3],
-        ]
+        [buf[index], buf[index + 1], buf[index + 2], buf[index + 3]]
     }
 
     fn sample_3x2() -> Vec<u8> {
@@ -485,7 +561,20 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(pixel(&out, w, 0, 0), pixel(&buf, 3, 1, 0));
         assert_eq!(pixel(&out, w, 1, 0), pixel(&buf, 3, 2, 0));
-        assert!(crop(3, 2, &buf, EditRect { x: 2, y: 0, width: 2, height: 1 }).is_err());
+        assert!(
+            crop(
+                3,
+                2,
+                &buf,
+                EditRect {
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 1
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -575,6 +664,104 @@ mod tests {
         );
         assert_eq!(pixel(&ellipse_buf, 20, 10, 10), [0, 0, 0, 0]);
         assert!(ellipse_buf.chunks(4).any(|p| p == [255, 0, 0, 255]));
+    }
+
+    fn reference_stamp_circle(
+        buf: &mut [u8],
+        width: u32,
+        height: u32,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: [u8; 3],
+    ) {
+        if radius <= 0.5 {
+            set_pixel(
+                buf,
+                width,
+                height,
+                cx.round() as i32,
+                cy.round() as i32,
+                color,
+            );
+            return;
+        }
+        let x0 = (cx - radius).floor() as i32;
+        let x1 = (cx + radius).ceil() as i32;
+        let y0 = (cy - radius).floor() as i32;
+        let y1 = (cy + radius).ceil() as i32;
+        let limit = radius * radius;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                if dx * dx + dy * dy <= limit {
+                    set_pixel(buf, width, height, x, y, color);
+                }
+            }
+        }
+    }
+
+    fn reference_draw_thick_line(
+        buf: &mut [u8],
+        width: u32,
+        height: u32,
+        from: (f32, f32),
+        to: (f32, f32),
+        thickness: u32,
+        color: [u8; 3],
+    ) {
+        let thickness = thickness.max(1) as f32;
+        let radius = thickness / 2.0;
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let steps = dx.hypot(dy).ceil().max(1.0) as usize;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            reference_stamp_circle(
+                buf,
+                width,
+                height,
+                from.0 + dx * t,
+                from.1 + dy * t,
+                radius,
+                color,
+            );
+        }
+    }
+
+    #[test]
+    fn circle_and_thick_line_match_pixel_reference() {
+        let color = [10, 20, 30];
+        for (cx, cy, radius) in [
+            (10.3, 9.7, 1.0),
+            (5.5, 5.5, 4.0),
+            (15.9, 12.1, 0.5),
+            (8.2, 8.8, 2.5),
+        ] {
+            let mut actual = vec![0u8; 20 * 20 * 4];
+            let mut expected = vec![0u8; 20 * 20 * 4];
+            stamp_circle(&mut actual, 20, 20, cx, cy, radius, color);
+            reference_stamp_circle(&mut expected, 20, 20, cx, cy, radius, color);
+            assert_eq!(actual, expected, "circle ({cx},{cy}) r={radius}");
+        }
+        for (from, to, thickness) in [
+            ((2.0, 3.0), (17.0, 11.0), 8),
+            ((1.5, 1.2), (1.5, 18.7), 4),
+            ((3.2, 3.2), (18.8, 3.2), 2),
+            ((4.0, 4.0), (4.0, 4.0), 8),
+            ((0.0, 2.0), (19.0, 2.5), 1),
+            ((19.5, 18.5), (2.0, 15.0), 3),
+        ] {
+            let mut actual = vec![0u8; 20 * 20 * 4];
+            let mut expected = vec![0u8; 20 * 20 * 4];
+            draw_thick_line(&mut actual, 20, 20, from, to, thickness, color);
+            reference_draw_thick_line(&mut expected, 20, 20, from, to, thickness, color);
+            assert_eq!(
+                actual, expected,
+                "line {from:?}->{to:?} thickness={thickness}"
+            );
+        }
     }
 
     #[test]
