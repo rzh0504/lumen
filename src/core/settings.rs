@@ -144,14 +144,9 @@ impl Settings {
         } else {
             selected.push(format.id.to_string());
         }
-        let all_selected = formats::all_formats().all(|item| {
-            selected.iter().any(|current| current == item.id)
-        });
-        self.association_formats = if all_selected {
-            None
-        } else {
-            Some(selected)
-        };
+        let all_selected =
+            formats::all_formats().all(|item| selected.iter().any(|current| current == item.id));
+        self.association_formats = if all_selected { None } else { Some(selected) };
     }
 
     pub fn set_all_association_formats(&mut self, selected: bool) {
@@ -283,8 +278,12 @@ mod tests {
         );
         assert!(settings.association_selected("png"));
 
-        settings.association_formats =
-            Some(vec![" PNG ".into(), "bogus".into(), "png".into(), "svg".into()]);
+        settings.association_formats = Some(vec![
+            " PNG ".into(),
+            "bogus".into(),
+            "png".into(),
+            "svg".into(),
+        ]);
         settings.normalize();
         assert_eq!(
             settings.association_formats,

@@ -57,12 +57,7 @@ pub struct ResolvedView {
 pub const MIN_SCALE: f32 = 0.01;
 pub const MAX_SCALE: f32 = 64.0;
 
-pub fn fit_scale(
-    viewport: SizeF,
-    image: SizeF,
-    pixel_scale: f32,
-    allow_upscale: bool,
-) -> f32 {
+pub fn fit_scale(viewport: SizeF, image: SizeF, pixel_scale: f32, allow_upscale: bool) -> f32 {
     if image.width <= 0.0
         || image.height <= 0.0
         || viewport.width <= 0.0
@@ -257,7 +252,16 @@ mod tests {
             width: 2000.0,
             height: 1600.0,
         };
-        let pan = clamp_pan(PointF { x: 900.0, y: -900.0 }, 1.0, VIEWPORT, large, 1.0);
+        let pan = clamp_pan(
+            PointF {
+                x: 900.0,
+                y: -900.0,
+            },
+            1.0,
+            VIEWPORT,
+            large,
+            1.0,
+        );
         assert!(close(pan.x, 500.0));
         assert!(close(pan.y, -400.0));
     }

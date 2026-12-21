@@ -116,13 +116,7 @@ fn main() {
                 },
                 move |window, cx| {
                     cx.new(|cx| {
-                        app::LumenApp::new(
-                            initial.clone(),
-                            server,
-                            settings_for_app,
-                            window,
-                            cx,
-                        )
+                        app::LumenApp::new(initial.clone(), server, settings_for_app, window, cx)
                     })
                 },
             )

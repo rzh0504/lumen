@@ -164,10 +164,7 @@ pub fn decode_thumb(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let width = u32::from_le_bytes(data[5..9].try_into().ok()?);
     let height = u32::from_le_bytes(data[9..13].try_into().ok()?);
     let pixels = &data[HEADER_LEN..];
-    if width == 0
-        || height == 0
-        || pixels.len() != width as usize * height as usize * 4
-    {
+    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
         return None;
     }
     Some((width, height, pixels.to_vec()))

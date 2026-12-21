@@ -141,7 +141,11 @@ pub fn unregister() -> anyhow::Result<()> {
             {
                 let _ = ext_key.delete_value("");
             }
-            remove_open_with_list_entry(&hkcu, &format!("{file_ext_root}\\OpenWithList"), &exe_name);
+            remove_open_with_list_entry(
+                &hkcu,
+                &format!("{file_ext_root}\\OpenWithList"),
+                &exe_name,
+            );
         }
     }
     notify_associations_changed();
@@ -173,11 +177,7 @@ pub fn open_default_apps_settings() -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-fn set_open_with_progid(
-    hkcu: &winreg::RegKey,
-    path: &str,
-    prog_id: &str,
-) -> anyhow::Result<()> {
+fn set_open_with_progid(hkcu: &winreg::RegKey, path: &str, prog_id: &str) -> anyhow::Result<()> {
     use winreg::RegValue;
     use winreg::enums::REG_NONE;
 

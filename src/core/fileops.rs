@@ -87,8 +87,8 @@ pub fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
 }
 
 const RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Validates a file stem (name without extension) for Windows rename rules.
@@ -96,10 +96,9 @@ pub fn rename_stem_error(stem: &str) -> Option<&'static str> {
     if stem.is_empty() {
         return Some("文件名不能为空");
     }
-    if stem
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-    {
+    if stem.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
         return Some("文件名包含无效字符");
     }
     if stem.ends_with('.') || stem.ends_with(' ') {

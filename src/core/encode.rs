@@ -107,7 +107,12 @@ pub struct EncodeOptions {
 }
 
 /// Encodes the first frame of a BGRA8 buffer into `options.format`.
-pub fn encode_bgra(width: u32, height: u32, bgra: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
+pub fn encode_bgra(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    options: EncodeOptions,
+) -> Result<Vec<u8>> {
     let expected = width as usize * height as usize * 4;
     if width == 0 || height == 0 || bgra.len() != expected {
         bail!("像素缓冲区尺寸不符");
@@ -216,10 +221,20 @@ mod tests {
     #[test]
     fn jpeg_quality_changes_output_size() {
         let pixels = gradient(64, 64);
-        let high = encode_bgra(64, 64, &pixels, options(OutputFormat::Jpeg, 95, FillColor::White))
-            .unwrap();
-        let low = encode_bgra(64, 64, &pixels, options(OutputFormat::Jpeg, 30, FillColor::White))
-            .unwrap();
+        let high = encode_bgra(
+            64,
+            64,
+            &pixels,
+            options(OutputFormat::Jpeg, 95, FillColor::White),
+        )
+        .unwrap();
+        let low = encode_bgra(
+            64,
+            64,
+            &pixels,
+            options(OutputFormat::Jpeg, 30, FillColor::White),
+        )
+        .unwrap();
         assert_eq!(&high[0..2], &[0xFF, 0xD8]);
         assert!(high.len() > low.len());
         let decoded = image::load_from_memory(&high).unwrap();
@@ -230,10 +245,20 @@ mod tests {
     fn jpeg_composites_transparency_over_fill_color() {
         // 8x8 fully transparent pixels.
         let pixels = vec![0u8; 8 * 8 * 4];
-        let white =
-            encode_bgra(8, 8, &pixels, options(OutputFormat::Jpeg, 100, FillColor::White)).unwrap();
-        let black =
-            encode_bgra(8, 8, &pixels, options(OutputFormat::Jpeg, 100, FillColor::Black)).unwrap();
+        let white = encode_bgra(
+            8,
+            8,
+            &pixels,
+            options(OutputFormat::Jpeg, 100, FillColor::White),
+        )
+        .unwrap();
+        let black = encode_bgra(
+            8,
+            8,
+            &pixels,
+            options(OutputFormat::Jpeg, 100, FillColor::Black),
+        )
+        .unwrap();
         let white_px = image::load_from_memory(&white)
             .unwrap()
             .to_rgb8()
@@ -251,15 +276,25 @@ mod tests {
     #[test]
     fn png_roundtrips_alpha_and_picks_color_type() {
         let opaque = [0u8, 0, 255, 255, 0, 255, 0, 255];
-        let png = encode_bgra(2, 1, &opaque, options(OutputFormat::Png, 90, FillColor::White))
-            .unwrap();
+        let png = encode_bgra(
+            2,
+            1,
+            &opaque,
+            options(OutputFormat::Png, 90, FillColor::White),
+        )
+        .unwrap();
         assert_eq!(&png[1..4], b"PNG");
         // IHDR: width(4) height(4) bit depth(1) color type(1) at offset 24..26.
         assert_eq!(png[25], 2, "opaque PNG should use RGB color type");
 
         let alpha = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let png = encode_bgra(2, 1, &alpha, options(OutputFormat::Png, 90, FillColor::White))
-            .unwrap();
+        let png = encode_bgra(
+            2,
+            1,
+            &alpha,
+            options(OutputFormat::Png, 90, FillColor::White),
+        )
+        .unwrap();
         assert_eq!(png[25], 6, "transparent PNG should use RGBA color type");
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
@@ -269,8 +304,13 @@ mod tests {
     #[test]
     fn webp_is_lossless_and_keeps_alpha() {
         let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let webp = encode_bgra(2, 1, &pixels, options(OutputFormat::WebP, 90, FillColor::White))
-            .unwrap();
+        let webp = encode_bgra(
+            2,
+            1,
+            &pixels,
+            options(OutputFormat::WebP, 90, FillColor::White),
+        )
+        .unwrap();
         assert_eq!(&webp[0..4], b"RIFF");
         let decoded = image::load_from_memory(&webp).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
@@ -280,8 +320,13 @@ mod tests {
     #[test]
     fn bmp_composites_transparency_over_fill_color() {
         let pixels = [0u8, 0, 255, 255, 255, 0, 0, 0];
-        let bmp = encode_bgra(2, 1, &pixels, options(OutputFormat::Bmp, 90, FillColor::Black))
-            .unwrap();
+        let bmp = encode_bgra(
+            2,
+            1,
+            &pixels,
+            options(OutputFormat::Bmp, 90, FillColor::Black),
+        )
+        .unwrap();
         assert_eq!(&bmp[0..2], b"BM");
         let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
             .unwrap()
@@ -295,8 +340,16 @@ mod tests {
         let options = options(OutputFormat::Png, 90, FillColor::White);
         assert!(encode_bgra(2, 2, &[0u8; 12], options).is_err());
         assert!(
-            encode_bgra(1, 1, &[0u8; 4], EncodeOptions { format: OutputFormat::Original, ..options })
-                .is_err()
+            encode_bgra(
+                1,
+                1,
+                &[0u8; 4],
+                EncodeOptions {
+                    format: OutputFormat::Original,
+                    ..options
+                }
+            )
+            .is_err()
         );
     }
 

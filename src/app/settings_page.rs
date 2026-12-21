@@ -1,8 +1,8 @@
 use gpui::{
     ClickEvent, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb, svg,
 };
-use lumen::core::settings::{CanvasColor, DefaultZoom, InteractionQuality};
 use lumen::core::formats;
+use lumen::core::settings::{CanvasColor, DefaultZoom, InteractionQuality};
 
 use super::{ClickHandler, LumenApp, SettingsSection, format_bytes};
 use crate::assets::*;
@@ -115,7 +115,9 @@ fn nav_item(
             palette().text_secondary
         }))
         .when(active, |el| el.bg(rgb(palette().item_hover)))
-        .when(!active, |el| el.hover(|style| style.bg(rgb(palette().item_hover))))
+        .when(!active, |el| {
+            el.hover(|style| style.bg(rgb(palette().item_hover)))
+        })
         .on_click(on_click)
         .when(active, |el| {
             el.child(
@@ -129,23 +131,22 @@ fn nav_item(
                     .bg(rgb(palette().accent)),
             )
         })
-        .child(
-            svg()
-                .path(icon)
-                .size(px(15.))
-                .text_color(rgb(if active {
-                    palette().text
-                } else {
-                    palette().text_muted
-                })),
-        )
+        .child(svg().path(icon).size(px(15.)).text_color(rgb(if active {
+            palette().text
+        } else {
+            palette().text_muted
+        })))
         .child(label)
 }
 
 fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     let (canvas, remember_window, ui_font) = {
         let settings = &app.settings;
-        (settings.canvas, settings.remember_window, settings.ui_font.clone())
+        (
+            settings.canvas,
+            settings.remember_window,
+            settings.ui_font.clone(),
+        )
     };
     let font_list_open = app.font_list_open;
     let font_names = if font_list_open {
@@ -568,13 +569,9 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                     .child(category.label),
             )
             .child(
-                card().p(px(12.)).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .children(items),
-                ),
+                card()
+                    .p(px(12.))
+                    .child(div().flex().flex_wrap().gap(px(8.)).children(items)),
             );
     }
 
@@ -675,7 +672,10 @@ fn about_section() -> Div {
         .child(section_label("Lumen"))
         .child(group(vec![row(
             "Lumen",
-            format!("版本 {} · Windows 优先的看图工具", env!("CARGO_PKG_VERSION")),
+            format!(
+                "版本 {} · Windows 优先的看图工具",
+                env!("CARGO_PKG_VERSION")
+            ),
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette().text_muted))
@@ -862,7 +862,11 @@ fn text_button(id: &'static str, label: &'static str, on_click: ClickHandler) ->
         .cursor_pointer()
         .text_size(px(12.))
         .text_color(rgb(palette().text_secondary))
-        .hover(|style| style.bg(rgb(palette().item_hover)).text_color(rgb(palette().text)))
+        .hover(|style| {
+            style
+                .bg(rgb(palette().item_hover))
+                .text_color(rgb(palette().text))
+        })
         .on_click(on_click)
         .child(label)
 }

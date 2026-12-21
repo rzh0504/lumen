@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use async_channel::Receiver;
-use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions, Stream};
+use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, prelude::*};
 
 pub struct InstanceServer {
     receiver: Receiver<Vec<PathBuf>>,
@@ -120,8 +120,7 @@ mod tests {
             PathBuf::from("C:/dir/新 建/photo.jpg"),
         ];
         let encoded = encode_paths(&paths).unwrap();
-        let decoded =
-            decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        let decoded = decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
         assert_eq!(decoded, paths);
         assert!(decode_paths("not json").is_none());
     }
@@ -133,8 +132,7 @@ mod tests {
 
         let path = PathBuf::from(std::ffi::OsString::from_wide(&[0x41, 0xD800, 0x42]));
         let encoded = encode_paths(std::slice::from_ref(&path)).unwrap();
-        let decoded =
-            decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        let decoded = decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
         assert_eq!(decoded, vec![path]);
     }
 }

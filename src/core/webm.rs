@@ -34,11 +34,11 @@ mod imp {
 
     use windows::Win32::Media::MediaFoundation::{
         IMFAttributes, IMFMediaType, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFSTARTUP_LITE, MFMediaType_Video,
-        MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFStartup,
-        MFVideoFormat_RGB32, MF_VERSION,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+        MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+        MFSTARTUP_LITE, MFStartup, MFVideoFormat_RGB32,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::core::{HSTRING, PCWSTR};
@@ -80,12 +80,10 @@ mod imp {
 
             let url = HSTRING::from(path.to_string_lossy().into_owned());
             let reader: IMFSourceReader =
-                MFCreateSourceReaderFromURL(PCWSTR::from_raw(url.as_ptr()), &attributes)
-                    .map_err(|err| anyhow::anyhow!("无法打开 WebM（可能缺少 Web 媒体扩展）：{err}"))?;
-            let _ = reader.SetStreamSelection(
-                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                false,
-            );
+                MFCreateSourceReaderFromURL(PCWSTR::from_raw(url.as_ptr()), &attributes).map_err(
+                    |err| anyhow::anyhow!("无法打开 WebM（可能缺少 Web 媒体扩展）：{err}"),
+                )?;
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, false);
 
             let media_type: IMFMediaType = MFCreateMediaType()?;
             media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -179,9 +177,7 @@ mod imp {
                     // The timestamp gap is the previous frame's duration, not this one's.
                     let inferred =
                         (((timestamp - previous) as u64) / 10_000).clamp(20, 1000) as u32;
-                    if !last_delay_explicit
-                        && let Some((_, previous_delay)) = frames.last_mut()
-                    {
+                    if !last_delay_explicit && let Some((_, previous_delay)) = frames.last_mut() {
                         *previous_delay = inferred;
                     }
                 }

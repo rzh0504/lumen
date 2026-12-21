@@ -77,7 +77,7 @@ pub fn set_wallpaper(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::UI::WindowsAndMessaging::{
-        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SystemParametersInfoW,
+        SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -103,8 +103,8 @@ pub fn recycle_path(path: &Path) -> Result<()> {
 
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-        SHFILEOPSTRUCTW, SHFileOperationW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
     };
     use windows::core::PCWSTR;
 
@@ -146,11 +146,7 @@ pub fn recycle_path(_path: &Path) -> Result<()> {
 /// Rasterizes a single line of text into a straight-alpha RGBA patch using GDI.
 /// The glyph coverage becomes alpha and the RGB channels are `color`.
 #[cfg(windows)]
-pub fn render_text_patch(
-    text: &str,
-    font_px: u32,
-    color: [u8; 3],
-) -> Result<(u32, u32, Vec<u8>)> {
+pub fn render_text_patch(text: &str, font_px: u32, color: [u8; 3]) -> Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
@@ -254,8 +250,12 @@ pub fn render_text_patch(
         anyhow::bail!("测量文字尺寸失败");
     }
     let pad = 2i32;
-    let width = (measure.right - measure.left).saturating_add(pad * 2).max(1);
-    let height = (measure.bottom - measure.top).saturating_add(pad * 2).max(1);
+    let width = (measure.right - measure.left)
+        .saturating_add(pad * 2)
+        .max(1);
+    let height = (measure.bottom - measure.top)
+        .saturating_add(pad * 2)
+        .max(1);
     if width > 8192 || height > 4096 {
         anyhow::bail!("文字过长");
     }
@@ -273,17 +273,8 @@ pub fn render_text_patch(
         ..Default::default()
     };
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let bitmap = unsafe {
-        CreateDIBSection(
-            Some(dc),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-    }
-    .map_err(|err| anyhow::anyhow!("创建文本位图失败：{err}"))?;
+    let bitmap = unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .map_err(|err| anyhow::anyhow!("创建文本位图失败：{err}"))?;
     let _bitmap_guard = unsafe { SelectedObject::select(dc, HGDIOBJ(bitmap.0)) };
     let mut draw_rect = RECT {
         left: pad,
@@ -303,8 +294,9 @@ pub fn render_text_patch(
 
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     if !bits.is_null() {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4)
+        };
         for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let coverage = pixel[1];
             if coverage > 0 {
@@ -338,11 +330,7 @@ pub fn set_sticker_topmost(window: &Window, pinned: bool) {
         let Some(hwnd) = window_hwnd(window) else {
             return;
         };
-        let insert_after = if pinned {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
+        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -434,8 +422,8 @@ pub fn leave_sticker_chrome(window: &Window, saved: Option<(isize, isize)>) {
             DWMWCP_DEFAULT, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SetWindowLongPtrW, SetWindowPos,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
         };
         let Some(hwnd) = window_hwnd(window) else {
             return;

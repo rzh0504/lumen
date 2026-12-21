@@ -1,8 +1,8 @@
 use std::path::Path;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "cur", "tif", "tiff", "svg", "webm",
-    "pbm", "pgm", "ppm", "pnm", "hdr",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "cur", "tif", "tiff", "svg", "webm", "pbm",
+    "pgm", "ppm", "pnm", "hdr",
 ];
 
 pub struct FormatInfo {

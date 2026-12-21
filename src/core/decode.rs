@@ -8,7 +8,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, RgbaImage, Frames,
+    AnimationDecoder, DynamicImage, Frame, Frames, ImageDecoder, ImageFormat, RgbaImage,
     imageops::FilterType,
 };
 
@@ -56,11 +56,7 @@ pub fn decode_still_file(path: &Path) -> Result<DecodedFile> {
 
 /// Decodes a still scaled down to roughly `max_width` x `max_height` when the
 /// format supports fast reduced decoding (JPEG); other formats decode at full size.
-pub fn decode_still_file_fit(
-    path: &Path,
-    max_width: u32,
-    max_height: u32,
-) -> Result<DecodedFile> {
+pub fn decode_still_file_fit(path: &Path, max_width: u32, max_height: u32) -> Result<DecodedFile> {
     if formats::is_webm(path) {
         return decode_webm_file(path, false);
     }
@@ -444,8 +440,7 @@ fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
     );
     let mut downsampled_from = None;
     if pixels > MAX_DECODED_PIXELS {
-        let (target_width, target_height) =
-            fit_pixel_budget(width, height, MAX_DECODED_PIXELS);
+        let (target_width, target_height) = fit_pixel_budget(width, height, MAX_DECODED_PIXELS);
         if (target_width, target_height) != (width, height) {
             image = image.resize_exact(target_width, target_height, FilterType::Triangle);
             downsampled_from = Some((width, height));
@@ -463,7 +458,11 @@ fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
 }
 
 fn tone_map_hdr(value: f32) -> u8 {
-    let linear = if value.is_finite() { value.max(0.0) } else { 0.0 };
+    let linear = if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    };
     let mapped = linear / (1.0 + linear);
     let srgb = mapped.powf(1.0 / 2.2);
     (srgb * 255.0).round().clamp(0.0, 255.0) as u8
@@ -509,9 +508,7 @@ fn decode_jpeg_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage
     decoder
         .decode_headers()
         .map_err(|err| anyhow!("JPEG 头部解析失败：{err:?}"))?;
-    let input_colorspace = decoder
-        .input_colorspace()
-        .unwrap_or(ColorSpace::YCbCr);
+    let input_colorspace = decoder.input_colorspace().unwrap_or(ColorSpace::YCbCr);
     let layout = match input_colorspace {
         ColorSpace::YCbCr => PixelLayout::Bgra,
         ColorSpace::RGB => {
