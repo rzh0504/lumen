@@ -5380,17 +5380,19 @@ fn render_zoom_osd(text: &str, bottom: f32) -> AnyElement {
 }
 
 fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
-    let (background, border, icon_color) = if error {
+    let (background, border, icon_color, icon) = if error {
         (
             palette().toast_error_bg,
             palette().toast_error_border,
             palette().danger,
+            ICON_ALERT,
         )
     } else {
         (
             palette().toast_success_bg,
             palette().toast_success_border,
             palette().success,
+            ICON_CHECK_CIRCLE,
         )
     };
     div()
@@ -5413,7 +5415,7 @@ fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
                 .border_color(rgb(border))
                 .child(
                     svg()
-                        .path(ICON_CHECK_CIRCLE)
+                        .path(icon)
                         .size(px(16.))
                         .text_color(rgb(icon_color)),
                 )
