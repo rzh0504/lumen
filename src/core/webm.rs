@@ -104,7 +104,10 @@ mod imp {
             if width == 0 || height == 0 {
                 bail!("WebM 视频尺寸无效");
             }
-            let frame_bytes = width as usize * height as usize * 4;
+            let frame_bytes = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| anyhow::anyhow!("WebM 单帧尺寸溢出（{width}×{height}）"))?;
             if frame_bytes > MAX_WEBM_BYTES {
                 bail!("WebM 单帧过大（{width}×{height}）");
             }
@@ -118,16 +121,21 @@ mod imp {
                         .then(|| ((1000u64 * denom as u64) / numer as u64).clamp(20, 1000) as u32)
                 })
                 .unwrap_or(33);
+            let row_bytes = (width as usize)
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("WebM 行宽溢出"))?;
             let stride = output_type
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .map(|value| value as i32)
-                .unwrap_or(width as i32 * 4);
-            let row_bytes = width as usize * 4;
+                .unwrap_or_else(|_| i32::try_from(row_bytes).unwrap_or(i32::MAX));
             let row_pitch = stride.unsigned_abs() as usize;
             if row_pitch < row_bytes {
                 bail!("WebM 输出步长无效");
             }
-            let required_len = row_pitch * (height as usize - 1) + row_bytes;
+            let required_len = row_pitch
+                .checked_mul(height as usize - 1)
+                .and_then(|bytes| bytes.checked_add(row_bytes))
+                .ok_or_else(|| anyhow::anyhow!("WebM 输出缓冲区大小溢出"))?;
 
             let mut frames: Vec<(RasterImage, u32)> = Vec::new();
             let mut total_bytes = 0usize;
