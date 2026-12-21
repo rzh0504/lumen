@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use image::{ImageBuffer, Rgba, imageops::FilterType};
 
 use super::decode::RasterImage;
+use super::resample;
 
 pub const THUMB_MAX_WIDTH: u32 = 144;
 pub const THUMB_MAX_HEIGHT: u32 = 96;
@@ -12,16 +14,21 @@ pub const THUMB_MAX_HEIGHT: u32 = 96;
 const MAGIC: &[u8; 4] = b"LUMT";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 13;
+const CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const PRUNE_EVERY_SAVES: u64 = 64;
+static SAVE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn thumb_key(path: &Path, modified: Option<SystemTime>, len: u64) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     hash = fnv1a(hash, &[VERSION]);
     hash = fnv1a(hash, path.to_string_lossy().to_lowercase().as_bytes());
     hash = fnv1a(hash, &len.to_le_bytes());
-    let mtime_nanos = modified
+    let (mtime_secs, mtime_nanos) = modified
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+        .map(|duration| (duration.as_secs(), duration.subsec_nanos()))
+        .unwrap_or((0, 0));
+    hash = fnv1a(hash, &mtime_secs.to_le_bytes());
     hash = fnv1a(hash, &mtime_nanos.to_le_bytes());
     hash = fnv1a(hash, &THUMB_MAX_WIDTH.to_le_bytes());
     hash = fnv1a(hash, &THUMB_MAX_HEIGHT.to_le_bytes());
@@ -50,10 +57,58 @@ pub fn cache_file(cache_dir: &Path, key: &str) -> PathBuf {
 pub fn save_thumb(cache_dir: &Path, key: &str, data: &[u8]) {
     let _ = std::fs::create_dir_all(cache_dir);
     let path = cache_file(cache_dir, key);
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!("{key}.{}-{unique}.tmp", std::process::id()));
+    if std::fs::write(&tmp, data).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
     }
+    if std::fs::rename(&tmp, &path).is_err() {
+        // Windows cannot rename onto an existing file, so replace it explicitly.
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+    }
+    let saves = SAVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if saves.is_multiple_of(PRUNE_EVERY_SAVES) {
+        prune_cache(cache_dir, CACHE_MAX_BYTES);
+    }
+}
+
+pub fn prune_cache(cache_dir: &Path, max_bytes: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "lumt") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        total = total.saturating_add(meta.len());
+        files.push((meta.modified().unwrap_or(UNIX_EPOCH), meta.len(), path));
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut removed = 0usize;
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn cache_stats(cache_dir: &Path) -> (usize, u64) {
@@ -118,18 +173,6 @@ pub fn decode_thumb(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, pixels.to_vec()))
 }
 
-pub fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
-    if width == 0 || height == 0 {
-        return (1, 1);
-    }
-    let scale = (max_width as f64 / width as f64)
-        .min(max_height as f64 / height as f64)
-        .min(1.0);
-    let target_width = ((width as f64 * scale).round() as u32).max(1);
-    let target_height = ((height as f64 * scale).round() as u32).max(1);
-    (target_width, target_height)
-}
-
 /// Downscales BGRA8 pixels without caring about channel order.
 pub fn resize_bgra(
     bgra: Vec<u8>,
@@ -142,7 +185,8 @@ pub fn resize_bgra(
     if bgra.len() != expected {
         bail!("像素缓冲区尺寸不符");
     }
-    let (target_width, target_height) = fit_dimensions(width, height, max_width, max_height);
+    let (target_width, target_height) =
+        resample::fit_dimensions(width, height, max_width, max_height);
     if target_width == width && target_height == height {
         return Ok(RasterImage {
             width,
@@ -202,10 +246,23 @@ mod tests {
     }
 
     #[test]
-    fn fit_dimensions_preserves_aspect_and_never_upscales() {
-        assert_eq!(fit_dimensions(4032, 3024, 144, 96), (128, 96));
-        assert_eq!(fit_dimensions(3024, 4032, 144, 96), (72, 96));
-        assert_eq!(fit_dimensions(32, 32, 144, 96), (32, 32));
+    fn prune_cache_removes_oldest_files_over_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-thumb-prune-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for key in ["a", "b", "c"] {
+            std::fs::write(cache_file(&root, key), [0u8; 10]).unwrap();
+        }
+        assert_eq!(prune_cache(&root, 100), 0);
+        assert_eq!(prune_cache(&root, 15), 2);
+        assert_eq!(cache_stats(&root), (1, 10));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
