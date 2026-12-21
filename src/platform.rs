@@ -152,6 +152,44 @@ pub fn render_text_patch(
     };
     use windows::core::w;
 
+    struct DcGuard(HDC);
+
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+
+    struct SelectedObject {
+        dc: HDC,
+        object: HGDIOBJ,
+        previous: HGDIOBJ,
+    }
+
+    impl SelectedObject {
+        unsafe fn select(dc: HDC, object: HGDIOBJ) -> Self {
+            let previous = unsafe { SelectObject(dc, object) };
+            Self {
+                dc,
+                object,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for SelectedObject {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.previous.0.is_null() {
+                    SelectObject(self.dc, self.previous);
+                }
+                let _ = DeleteObject(self.object);
+            }
+        }
+    }
+
     if text.is_empty() {
         anyhow::bail!("文字为空");
     }
@@ -160,6 +198,7 @@ pub fn render_text_patch(
     if dc.0.is_null() {
         anyhow::bail!("创建文本绘制上下文失败");
     }
+    let _dc_guard = DcGuard(dc);
     let font: HFONT = unsafe {
         CreateFontW(
             -(font_px.max(6) as i32),
@@ -179,12 +218,9 @@ pub fn render_text_patch(
         )
     };
     if font.0.is_null() {
-        unsafe {
-            let _ = DeleteDC(dc);
-        }
         anyhow::bail!("创建字体失败");
     }
-    let old_font = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
+    let _font_guard = unsafe { SelectedObject::select(dc, HGDIOBJ(font.0)) };
     unsafe {
         let _ = SetBkMode(dc, OPAQUE);
         let _ = SetBkColor(dc, COLORREF(0));
@@ -206,22 +242,12 @@ pub fn render_text_patch(
         )
     };
     if measured <= 0 {
-        unsafe {
-            SelectObject(dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-            let _ = DeleteDC(dc);
-        }
         anyhow::bail!("测量文字尺寸失败");
     }
     let pad = 2i32;
     let width = (measure.right - measure.left).saturating_add(pad * 2).max(1);
     let height = (measure.bottom - measure.top).saturating_add(pad * 2).max(1);
     if width > 8192 || height > 4096 {
-        unsafe {
-            SelectObject(dc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-            let _ = DeleteDC(dc);
-        }
         anyhow::bail!("文字过长");
     }
 
@@ -249,7 +275,7 @@ pub fn render_text_patch(
         )
     }
     .map_err(|err| anyhow::anyhow!("创建文本位图失败：{err}"))?;
-    let old_bitmap = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+    let _bitmap_guard = unsafe { SelectedObject::select(dc, HGDIOBJ(bitmap.0)) };
     let mut draw_rect = RECT {
         left: pad,
         top: pad,
@@ -282,13 +308,6 @@ pub fn render_text_patch(
         }
     }
 
-    unsafe {
-        SelectObject(dc, old_bitmap);
-        SelectObject(dc, old_font);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteDC(dc);
-    }
     Ok((width as u32, height as u32, rgba))
 }
 
