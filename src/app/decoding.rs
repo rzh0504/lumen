@@ -26,23 +26,30 @@ impl LumenApp {
             };
             if staged {
                 if formats::is_webm(&path) {
-                    let head_path = path.clone();
-                    let head_task = executor.spawn_with_priority(Priority::High, async move {
-                        load_webm_head_image(&head_path)
+                    let (head_sender, head_receiver) = async_channel::unbounded();
+                    let webm_path = path.clone();
+                    let webm_task = executor.spawn_with_priority(Priority::High, async move {
+                        load_webm_progressive(&webm_path, WEBM_HEAD_FRAMES, head_sender)
                     });
-                    let head = head_task.await;
-                    let continue_full = match head {
-                        Ok((loaded, finished)) => this
+                    let continue_full = match head_receiver.recv().await {
+                        Ok(Ok((loaded, finished))) => this
                             .update(cx, |this, cx| {
                                 this.on_staged_decoded(path.clone(), loaded, finished, cx);
                                 !finished
                             })
                             .unwrap_or(false),
-                        Err(_) => true,
+                        Ok(Err(_)) | Err(_) => true,
                     };
                     if !continue_full {
                         return;
                     }
+                    let result = webm_task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(Some(loaded)) => this.on_decoded(path, Ok(loaded), cx),
+                        Ok(None) => {}
+                        Err(err) => this.on_decoded(path, Err(err), cx),
+                    });
+                    return;
                 } else {
                     let still_path = path.clone();
                     let still_svg = svg_renderer.clone();

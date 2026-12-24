@@ -36,6 +36,7 @@ pub struct AnimationFrame {
     pub delay_ms: u32,
 }
 
+#[derive(Clone)]
 pub struct RasterImage {
     pub width: u32,
     pub height: u32,
@@ -159,12 +160,19 @@ fn decode_webm_file(path: &Path, allow_animation: bool) -> Result<DecodedFile> {
     decoded_from_webm_frames(frames)
 }
 
-/// Decodes the leading WebM frames so playback can start before the full file
-/// is decoded. Returns whether the end of the stream was reached.
-pub fn decode_webm_head(path: &Path, max_frames: usize) -> Result<(DecodedFile, bool)> {
-    let chunk = super::webm::decode_chunk(path, max_frames)?;
-    let finished = chunk.reached_end;
-    Ok((decoded_from_webm_frames(chunk.frames)?, finished))
+/// Decodes WebM in one pass, delivering the leading `head_frames` once for
+/// early display and returning the complete film without re-reading the head.
+pub fn decode_webm_progressive(
+    path: &Path,
+    head_frames: usize,
+    max_frames: usize,
+    on_head: impl FnOnce(Result<(DecodedFile, bool)>) + Send,
+) -> Result<DecodedFile> {
+    let chunk = super::webm::decode_chunk_with_head(path, head_frames, max_frames, move |head| {
+        let finished = head.reached_end;
+        on_head(decoded_from_webm_frames(head.frames).map(|decoded| (decoded, finished)));
+    })?;
+    decoded_from_webm_frames(chunk.frames)
 }
 
 fn decoded_from_webm_frames(mut frames: Vec<(RasterImage, u32)>) -> Result<DecodedFile> {

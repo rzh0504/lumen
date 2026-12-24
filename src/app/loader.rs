@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{RenderImage, SvgRenderer};
@@ -8,7 +9,7 @@ use lumen::core::{resample, thumbs};
 
 use super::{
     DISPLAY_PREVIEW_MAX_SIDE, DISPLAY_PREVIEW_MIN_PIXELS, SVG_MAX_LONG_SIDE, SVG_MIN_LONG_SIDE,
-    WEBM_HEAD_FRAMES, format_label,
+    format_label,
 };
 
 pub(super) struct LoadedImage {
@@ -177,20 +178,46 @@ fn loaded_from_animation(
     })
 }
 
-pub(super) fn load_webm_head_image(path: &Path) -> Result<(LoadedImage, bool)> {
+fn loaded_from_webm_decoded(
+    decoded: DecodedFile,
+    format_label: String,
+    file_size: u64,
+) -> Result<LoadedImage> {
+    match decoded {
+        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size),
+        DecodedFile::Animation(animation) => {
+            loaded_from_animation(animation, format_label, file_size)
+        }
+        DecodedFile::Svg(_) => anyhow::bail!("WebM 不应解码为 SVG"),
+    }
+}
+
+pub(super) fn load_webm_progressive(
+    path: &Path,
+    head_frames: usize,
+    head_sender: async_channel::Sender<Result<(LoadedImage, bool)>>,
+) -> Result<Option<LoadedImage>> {
     let metadata =
         std::fs::metadata(path).with_context(|| format!("读取文件信息失败：{}", path.display()))?;
     let file_size = metadata.len();
     let format_label = format_label(path);
-    let (decoded, finished) = decode::decode_webm_head(path, WEBM_HEAD_FRAMES)?;
-    let loaded = match decoded {
-        DecodedFile::Raster(raster) => loaded_from_raster(raster, format_label, file_size)?,
-        DecodedFile::Animation(animation) => {
-            loaded_from_animation(animation, format_label, file_size)?
-        }
-        DecodedFile::Svg(_) => anyhow::bail!("WebM 不应解码为 SVG"),
-    };
-    Ok((loaded, finished))
+    let head_format_label = format_label.clone();
+    let head_finished = Arc::new(AtomicBool::new(false));
+    let finished_flag = head_finished.clone();
+    let decoded = decode::decode_webm_progressive(path, head_frames, usize::MAX, move |head| {
+        let result = head.and_then(|(decoded, finished)| {
+            if finished {
+                finished_flag.store(true, Ordering::Relaxed);
+            }
+            loaded_from_webm_decoded(decoded, head_format_label.clone(), file_size)
+                .map(|loaded| (loaded, finished))
+        });
+        let _ = head_sender.try_send(result);
+    })?;
+    if head_finished.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    loaded_from_webm_decoded(decoded, format_label, file_size).map(Some)
 }
 
 pub(super) fn load_still_image(path: &Path, svg_renderer: SvgRenderer) -> Result<LoadedImage> {

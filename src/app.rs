@@ -48,7 +48,7 @@ use crate::theme::*;
 use cache::{CacheEntry, TileCache, lookup_tile, schedule_tiles, tiles_ready, visible_tile_coords};
 use loader::{
     LoadedImage, animation_frame_delay, build_display_preview, load_image, load_preload_image,
-    load_still_image, load_webm_head_image, preview_eligible,
+    load_still_image, load_webm_progressive, preview_eligible,
 };
 use util::*;
 use widgets::*;

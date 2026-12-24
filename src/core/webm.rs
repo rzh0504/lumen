@@ -16,13 +16,24 @@ pub fn decode_frames(path: &Path, max_frames: usize) -> Result<Vec<(RasterImage,
 
 /// Decodes up to `max_frames`; `reached_end` tells whether more frames exist.
 pub fn decode_chunk(path: &Path, max_frames: usize) -> Result<WebmChunk> {
+    decode_chunk_with_head(path, 0, max_frames, |_| {})
+}
+
+/// Decodes up to `max_frames`, reporting the leading `head_frames` (or whatever
+/// was decoded before EOF) exactly once before continuing with the rest.
+pub fn decode_chunk_with_head(
+    path: &Path,
+    head_frames: usize,
+    max_frames: usize,
+    on_head: impl FnOnce(WebmChunk) + Send,
+) -> Result<WebmChunk> {
     #[cfg(windows)]
     {
-        imp::decode_chunk(path, max_frames)
+        imp::decode_chunk(path, head_frames, max_frames, on_head)
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, max_frames);
+        let _ = (path, head_frames, max_frames, on_head);
         bail!("WebM 解码仅支持 Windows")
     }
 }
@@ -46,10 +57,15 @@ mod imp {
     const MAX_WEBM_FRAMES: usize = 1200;
     const MAX_WEBM_BYTES: usize = 256 * 1024 * 1024;
 
-    pub fn decode_chunk(path: &Path, max_frames: usize) -> Result<WebmChunk> {
+    pub fn decode_chunk(
+        path: &Path,
+        head_frames: usize,
+        max_frames: usize,
+        on_head: impl FnOnce(WebmChunk) + Send,
+    ) -> Result<WebmChunk> {
         ensure_media_foundation()?;
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let result = decode_inner(path, max_frames);
+        let result = decode_inner(path, head_frames, max_frames, on_head);
         if com_initialized {
             unsafe { CoUninitialize() };
         }
@@ -69,8 +85,15 @@ mod imp {
         }
     }
 
-    fn decode_inner(path: &Path, max_frames: usize) -> Result<WebmChunk> {
+    fn decode_inner(
+        path: &Path,
+        head_frames: usize,
+        max_frames: usize,
+        on_head: impl FnOnce(WebmChunk) + Send,
+    ) -> Result<WebmChunk> {
         let max_frames = max_frames.clamp(1, MAX_WEBM_FRAMES);
+        let head_frames = head_frames.min(max_frames);
+        let mut on_head = (head_frames > 0).then_some(on_head);
         unsafe {
             let mut attributes: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attributes, 1)?;
@@ -225,6 +248,20 @@ mod imp {
                 }
                 total_bytes += frame_bytes;
                 frames.push((image, frame_delay));
+                if frames.len() == head_frames
+                    && let Some(callback) = on_head.take()
+                {
+                    callback(WebmChunk {
+                        frames: frames.clone(),
+                        reached_end: false,
+                    });
+                }
+            }
+            if let Some(callback) = on_head.take() {
+                callback(WebmChunk {
+                    frames: frames.clone(),
+                    reached_end: true,
+                });
             }
             Ok(WebmChunk {
                 frames,
