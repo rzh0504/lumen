@@ -1,0 +1,453 @@
+use super::*;
+
+impl LumenApp {
+    // ----- open / drop / settings navigation -----
+
+    pub(super) fn pick_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开图片".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.open_path(path, cx));
+                }
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error_notice(format!("打开文件对话框失败：{err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.open_folder(path, cx));
+                }
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_error_notice(format!("打开文件夹对话框失败：{err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_open_file(
+        &mut self,
+        _: &OpenFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        self.pick_file(cx);
+    }
+
+    pub(super) fn on_open_folder(
+        &mut self,
+        _: &OpenFolder,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        self.pick_folder(cx);
+    }
+
+    pub(super) fn on_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        if self.settings_open {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
+    }
+
+    pub(super) fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_dialog.is_some() {
+            self.cancel_rename_dialog(window, cx);
+        } else if self.save_dialog.is_some() {
+            self.cancel_save_dialog(window, cx);
+        } else if self.is_zoom_menu_open() {
+            self.close_zoom_menu(window, cx);
+        } else if self.popover.take().is_some() {
+            cx.notify();
+        } else if self.editor.is_some() {
+            self.cancel_editor(window, cx);
+        } else if self.settings_open {
+            if self.font_list_open {
+                self.font_list_open = false;
+                cx.notify();
+            } else {
+                self.close_settings(window, cx);
+            }
+        } else if self.borderless_pending {
+            self.borderless_pending = false;
+            cx.notify();
+        } else if self.borderless {
+            self.exit_borderless_by_user(window, cx);
+        }
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.borderless_pending = false;
+        if self.borderless {
+            self.set_borderless(false, window, cx);
+        }
+        self.settings_open = true;
+        self.close_all_popovers(cx);
+        window.focus(&self.focus_handle, cx);
+        self.zoom_osd = None;
+        self.cancel_zoom_animation();
+        self.font_list_open = false;
+        self.drag = None;
+        self.slider_drag = false;
+        self.filmstrip_visible = false;
+        self.refresh_thumb_cache_stats(cx);
+        self.sync_animation(cx);
+        cx.notify();
+    }
+
+    pub(super) fn load_font_names(&mut self, cx: &mut Context<Self>) {
+        if !self.font_names.is_empty() {
+            return;
+        }
+        let mut pool: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .filter(|name| !name.is_empty() && !name.starts_with('@'))
+            .collect();
+        pool.sort_by_key(|name| name.to_lowercase());
+        pool.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let mut ordered = Vec::with_capacity(pool.len() + 6);
+        let mut wanted = vec![
+            self.settings.ui_font.clone(),
+            "Segoe UI".to_string(),
+            "Microsoft YaHei UI".to_string(),
+            "Microsoft YaHei".to_string(),
+            "SimSun".to_string(),
+            "Consolas".to_string(),
+        ];
+        for want in wanted.drain(..) {
+            if let Some(pos) = pool
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&want))
+            {
+                ordered.push(pool.remove(pos));
+            }
+        }
+        ordered.extend(pool);
+        self.font_names = ordered;
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.sync_animation(cx);
+        cx.notify();
+        if self.settings.borderless_mode
+            && !self.borderless
+            && !self.borderless_auto_suppressed
+            && self.displayed.is_some()
+        {
+            self.toggle_borderless(window, cx);
+        }
+    }
+
+    pub(super) fn mutate_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut Settings),
+    ) {
+        let old = self.settings.clone();
+        mutate(&mut self.settings);
+        self.settings.normalize();
+        if let Err(err) = self.settings.save() {
+            self.show_notice(format!("保存设置失败：{err:#}"), true, cx);
+        }
+        if old.cache_budget_mb != self.settings.cache_budget_mb {
+            self.evict_cache(cx);
+            self.preload_skipped.clear();
+            self.preload_neighbors(cx);
+        }
+        if old.autoplay_animation != self.settings.autoplay_animation {
+            if !self.settings.autoplay_animation {
+                self.anim_generation += 1;
+                self.anim_running = false;
+                self.anim_frame = 0;
+            }
+            self.sync_animation(cx);
+        }
+        if old.preload_neighbors != self.settings.preload_neighbors
+            && self.settings.preload_neighbors
+        {
+            self.preload_skipped.clear();
+            self.preload_neighbors(cx);
+        }
+        if old.borderless_mode != self.settings.borderless_mode {
+            self.borderless_auto_suppressed = false;
+        }
+        if old.interaction_quality != self.settings.interaction_quality {
+            self.interaction_until = None;
+            self.interaction_timer_running = false;
+            self.interaction_generation += 1;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let Some(path) = paths.paths().first().cloned() else {
+            return;
+        };
+        self.open_any_path(path, cx);
+    }
+
+    pub(super) fn open_any_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_dir() {
+            self.open_folder(path, cx);
+        } else {
+            self.open_path(path, cx);
+        }
+    }
+
+    pub(super) fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.borderless_auto_suppressed = false;
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_dir() {
+            self.open_folder(path, cx);
+            return;
+        }
+        let name = display_name(&path);
+        if !formats::is_supported_path(&path) {
+            self.set_error_notice(format!("不支持的格式：{name}"), cx);
+            return;
+        }
+        let Some(dir) = path.parent().map(Path::to_path_buf) else {
+            self.set_error_notice(format!("无法定位文件所在文件夹：{name}"), cx);
+            return;
+        };
+        self.settings_open = false;
+        if self
+            .dir
+            .as_deref()
+            .is_some_and(|current| paths_match(current, &dir))
+            && let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| paths_match(entry, &path))
+        {
+            self.show_index(index, cx);
+            return;
+        }
+
+        self.open_generation += 1;
+        let generation = self.open_generation;
+        self.target = Some(path.clone());
+        self.notice = None;
+        self.sync_animation(cx);
+        let scan_dir = dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { scan::list_images_in_dir(&scan_dir) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.open_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(entries) => {
+                        let found = entries.iter().position(|entry| paths_match(entry, &path));
+                        this.entries = entries;
+                        this.dir = Some(dir);
+                        this.reset_thumbs(cx);
+                        if let Some(index) = found {
+                            this.show_index(index, cx);
+                        } else {
+                            this.restore_target_after_failure(
+                                format!("当前文件夹没有找到 {name}"),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        this.restore_target_after_failure(format!("读取文件夹失败：{err:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn open_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.borderless_auto_suppressed = false;
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        self.settings_open = false;
+        self.open_generation += 1;
+        let generation = self.open_generation;
+        self.notice = None;
+        let scan_dir = dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { scan::list_images_in_dir(&scan_dir) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.open_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(entries) if entries.is_empty() => {
+                        this.restore_target_after_failure(
+                            format!("文件夹里没有支持的图片：{}", display_name(&dir)),
+                            cx,
+                        );
+                    }
+                    Ok(entries) => {
+                        this.dir = Some(dir);
+                        this.entries = entries;
+                        this.reset_thumbs(cx);
+                        this.show_index(0, cx);
+                    }
+                    Err(err) => {
+                        this.restore_target_after_failure(format!("读取文件夹失败：{err:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ----- navigation -----
+
+    pub(super) fn show_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let index = index.min(self.entries.len() - 1);
+        if index != self.index {
+            self.nav_direction = if index > self.index { 1 } else { -1 };
+        }
+        let path = self.entries[index].clone();
+        self.index = index;
+        self.target = Some(path.clone());
+        self.notice = None;
+        self.zoom_osd = None;
+        self.cancel_zoom_animation();
+        self.close_all_popovers(cx);
+        self.clear_preview(cx);
+        self.sync_animation(cx);
+        self.ensure_visible_thumbs(cx);
+        if let Some(cached) = self.cache_get(&path) {
+            self.apply_displayed(
+                path,
+                cached.image,
+                cached.preview,
+                cached.width,
+                cached.height,
+                cached.downsampled_from,
+                cached.format_label,
+                cached.file_size,
+                cx,
+            );
+        } else {
+            if let Some(thumb) = self.thumbs.get(&path).cloned() {
+                self.set_preview(path.clone(), thumb, cx);
+            }
+            self.request_decode(path, Priority::High, true, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let next = self.index as isize + step;
+        if next < 0 || next >= self.entries.len() as isize {
+            return;
+        }
+        self.show_index(next as usize, cx);
+    }
+
+    pub(super) fn on_prev_image(
+        &mut self,
+        _: &PrevImage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open && !self.modal_open() {
+            self.step(-1, cx);
+        }
+    }
+
+    pub(super) fn on_next_image(
+        &mut self,
+        _: &NextImage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open && !self.modal_open() {
+            self.step(1, cx);
+        }
+    }
+
+    pub(super) fn on_first_image(
+        &mut self,
+        _: &FirstImage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open && !self.modal_open() && !self.entries.is_empty() {
+            self.show_index(0, cx);
+        }
+    }
+
+    pub(super) fn on_last_image(
+        &mut self,
+        _: &LastImage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open && !self.modal_open() && !self.entries.is_empty() {
+            self.show_index(self.entries.len() - 1, cx);
+        }
+    }
+}
