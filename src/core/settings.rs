@@ -185,7 +185,25 @@ impl Settings {
                 .with_context(|| format!("创建配置目录失败：{}", parent.display()))?;
         }
         let data = serde_json::to_vec_pretty(self)?;
-        fs::write(path, data).with_context(|| format!("写入配置失败：{}", path.display()))
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("settings.json");
+        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+        if let Err(err) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("写入配置临时文件失败：{}", tmp.display()));
+        }
+        let result = fs::rename(&tmp, path).or_else(|_| {
+            // Windows cannot rename onto an existing file, so replace it explicitly.
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path)
+        });
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("写入配置失败：{}", path.display()));
+        }
+        Ok(())
     }
 }
 
