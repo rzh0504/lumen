@@ -2695,11 +2695,26 @@ impl LumenApp {
             && x <= origin.x + viewer.width
             && y >= origin.y
             && y <= origin.y + viewer.height;
+        let mut changed = false;
+        let side = if in_viewer && x <= origin.x + BORDERLESS_NAV_HOT_ZONE {
+            Some(BorderlessSide::Prev)
+        } else if in_viewer && x >= origin.x + viewer.width - BORDERLESS_NAV_HOT_ZONE {
+            Some(BorderlessSide::Next)
+        } else {
+            None
+        };
+        if side != self.borderless_hover_side {
+            self.borderless_hover_side = side;
+            changed = true;
+        }
         let show = self.entries.len() > 1
             && in_viewer
             && y >= origin.y + viewer.height - FILMSTRIP_HOT_ZONE;
         if show != self.filmstrip_visible {
             self.filmstrip_visible = show;
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -3291,33 +3306,6 @@ impl LumenApp {
         } else if self.entries.is_empty() {
             div().into_any_element()
         } else {
-            let has_multiple = self.entries.len() > 1;
-            let mut controls = div().flex().items_center().gap(px(2.));
-            if has_multiple {
-                controls = controls.child(nav_step_button(
-                    "bb-prev",
-                    ICON_CHEVRON_LEFT,
-                    -1,
-                    self.index > 0,
-                    cx,
-                ));
-            }
-            controls = controls.child(
-                div()
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().text_muted))
-                    .child(format!("{} / {}", self.index + 1, self.entries.len())),
-            );
-            if has_multiple {
-                controls = controls.child(nav_step_button(
-                    "bb-next",
-                    ICON_CHEVRON_RIGHT,
-                    1,
-                    self.index + 1 < self.entries.len(),
-                    cx,
-                ));
-            }
             div()
                 .absolute()
                 .left_0()
@@ -3327,7 +3315,12 @@ impl LumenApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(controls)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().text_muted))
+                        .child(format!("{} / {}", self.index + 1, self.entries.len())),
+                )
                 .into_any_element()
         };
 
@@ -3926,6 +3919,37 @@ impl Render for LumenApp {
             {
                 viewer_area = viewer_area.child(self.render_filmstrip(cx));
             }
+            if !self.borderless
+                && self.editor.is_none()
+                && self.displayed.is_some()
+                && window.is_window_hovered()
+            {
+                let has_multiple = self.entries.len() > 1;
+                let show_prev = has_multiple
+                    && self.index > 0
+                    && matches!(self.borderless_hover_side, Some(BorderlessSide::Prev));
+                let show_next = has_multiple
+                    && self.index + 1 < self.entries.len()
+                    && matches!(self.borderless_hover_side, Some(BorderlessSide::Next));
+                if show_prev {
+                    viewer_area = viewer_area.child(borderless_nav_button(
+                        "viewer-prev",
+                        ICON_CHEVRON_LEFT,
+                        -1,
+                        true,
+                        cx,
+                    ));
+                }
+                if show_next {
+                    viewer_area = viewer_area.child(borderless_nav_button(
+                        "viewer-next",
+                        ICON_CHEVRON_RIGHT,
+                        1,
+                        false,
+                        cx,
+                    ));
+                }
+            }
             root = root.child(viewer_area);
             if self.editor.is_some() {
                 root = root.child(editor::render_toolbar(self, cx));
@@ -4315,44 +4339,6 @@ fn icon_button(
                 .size(px(15.))
                 .text_color(rgb(palette().text_secondary)),
         )
-}
-
-fn nav_step_button(
-    id: &'static str,
-    icon: &'static str,
-    delta: isize,
-    enabled: bool,
-    cx: &mut Context<LumenApp>,
-) -> Stateful<Div> {
-    let button = div()
-        .id(id)
-        .size(px(28.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .occlude();
-    if enabled {
-        button
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.step(delta, cx);
-            }))
-            .child(
-                svg()
-                    .path(icon)
-                    .size(px(15.))
-                    .text_color(rgb(palette().text_secondary)),
-            )
-    } else {
-        button.opacity(0.35).child(
-            svg()
-                .path(icon)
-                .size(px(15.))
-                .text_color(rgb(palette().text_muted)),
-        )
-    }
 }
 
 fn borderless_nav_button(
