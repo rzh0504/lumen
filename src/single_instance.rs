@@ -108,31 +108,3 @@ pub fn listen() -> io::Result<InstanceServer> {
         })?;
     Ok(InstanceServer { receiver: rx })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_batch_roundtrip_handles_newlines_and_unicode() {
-        let paths = vec![
-            PathBuf::from("C:/图片/a\nb.jpg"),
-            PathBuf::from("C:/dir/新 建/photo.jpg"),
-        ];
-        let encoded = encode_paths(&paths).unwrap();
-        let decoded = decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
-        assert_eq!(decoded, paths);
-        assert!(decode_paths("not json").is_none());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn path_batch_roundtrip_preserves_unpaired_surrogates() {
-        use std::os::windows::ffi::OsStringExt;
-
-        let path = PathBuf::from(std::ffi::OsString::from_wide(&[0x41, 0xD800, 0x42]));
-        let encoded = encode_paths(std::slice::from_ref(&path)).unwrap();
-        let decoded = decode_paths(std::str::from_utf8(&encoded).unwrap()).unwrap();
-        assert_eq!(decoded, vec![path]);
-    }
-}

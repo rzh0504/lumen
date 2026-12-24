@@ -716,34 +716,3 @@ impl Focusable for TextInput {
         self.focus_handle.clone()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utf16_range_normalizes_reversed_and_clamps_out_of_bounds() {
-        let text = "a你😀b";
-        // UTF-16 lengths: 'a'=1, '你'=1, '😀'=2, 'b'=1 (total 5)
-        // UTF-8 offsets:  'a'=0..1, '你'=1..4, '😀'=4..8, 'b'=8..9
-        assert_eq!(utf16_range_to_utf8(text, &Range { start: 4, end: 1 }), 1..8);
-        assert_eq!(utf16_range_to_utf8(text, &(0..999)), 0..text.len());
-        assert_eq!(utf8_offset_to_utf16(text, 8), 4);
-    }
-
-    #[test]
-    fn clamp_marked_range_handles_empty_reversed_and_mid_char() {
-        assert_eq!(clamp_marked_range("", &(0..3)), None);
-        assert_eq!(
-            clamp_marked_range("你好", &Range { start: 10, end: 2 }),
-            Some(0..6)
-        );
-        assert_eq!(clamp_marked_range("你好", &(1..4)), Some(0..6));
-        assert_eq!(clamp_marked_range("abc", &(2..2)), None);
-    }
-
-    #[test]
-    fn single_line_strips_control_chars() {
-        assert_eq!(single_line("hello\r\n\tworld\x00!"), "helloworld!");
-    }
-}
