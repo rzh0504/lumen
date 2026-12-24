@@ -3291,6 +3291,33 @@ impl LumenApp {
         } else if self.entries.is_empty() {
             div().into_any_element()
         } else {
+            let has_multiple = self.entries.len() > 1;
+            let mut controls = div().flex().items_center().gap(px(2.));
+            if has_multiple {
+                controls = controls.child(nav_step_button(
+                    "bb-prev",
+                    ICON_CHEVRON_LEFT,
+                    -1,
+                    self.index > 0,
+                    cx,
+                ));
+            }
+            controls = controls.child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().text_muted))
+                    .child(format!("{} / {}", self.index + 1, self.entries.len())),
+            );
+            if has_multiple {
+                controls = controls.child(nav_step_button(
+                    "bb-next",
+                    ICON_CHEVRON_RIGHT,
+                    1,
+                    self.index + 1 < self.entries.len(),
+                    cx,
+                ));
+            }
             div()
                 .absolute()
                 .left_0()
@@ -3300,12 +3327,7 @@ impl LumenApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().text_muted))
-                        .child(format!("{} / {}", self.index + 1, self.entries.len())),
-                )
+                .child(controls)
                 .into_any_element()
         };
 
@@ -4293,6 +4315,44 @@ fn icon_button(
                 .size(px(15.))
                 .text_color(rgb(palette().text_secondary)),
         )
+}
+
+fn nav_step_button(
+    id: &'static str,
+    icon: &'static str,
+    delta: isize,
+    enabled: bool,
+    cx: &mut Context<LumenApp>,
+) -> Stateful<Div> {
+    let button = div()
+        .id(id)
+        .size(px(28.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude();
+    if enabled {
+        button
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(palette().surface_hover)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.step(delta, cx);
+            }))
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(15.))
+                    .text_color(rgb(palette().text_secondary)),
+            )
+    } else {
+        button.opacity(0.35).child(
+            svg()
+                .path(icon)
+                .size(px(15.))
+                .text_color(rgb(palette().text_muted)),
+        )
+    }
 }
 
 fn borderless_nav_button(
