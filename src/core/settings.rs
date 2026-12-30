@@ -180,30 +180,9 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建配置目录失败：{}", parent.display()))?;
-        }
         let data = serde_json::to_vec_pretty(self)?;
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("settings.json");
-        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-        if let Err(err) = fs::write(&tmp, data) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("写入配置临时文件失败：{}", tmp.display()));
-        }
-        let result = fs::rename(&tmp, path).or_else(|_| {
-            // Windows cannot rename onto an existing file, so replace it explicitly.
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path)
-        });
-        if let Err(err) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("写入配置失败：{}", path.display()));
-        }
-        Ok(())
+        super::fileops::atomic_write(path, &data, true)
+            .with_context(|| format!("写入配置失败：{}", path.display()))
     }
 }
 
@@ -245,6 +224,22 @@ mod tests {
         };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn save_to_replaces_existing_settings() {
+        let path = temp_file("replace.json");
+        let mut settings = Settings {
+            canvas: CanvasColor::Light,
+            ..Settings::default()
+        };
+        settings.save_to(&path).unwrap();
+
+        settings.canvas = CanvasColor::Black;
+        settings.save_to(&path).unwrap();
+
+        assert_eq!(Settings::load_from(&path).canvas, CanvasColor::Black);
         fs::remove_file(&path).unwrap();
     }
 

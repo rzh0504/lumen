@@ -189,12 +189,11 @@ impl LumenApp {
             self.set_save_dialog_error("保存位置与当前文件相同".into(), cx);
             return;
         }
-        if dest.exists()
-            && dialog
-                .confirmed_overwrite
-                .as_ref()
-                .is_none_or(|confirmed| !fileops::same_path_ignore_case(confirmed, &dest))
-        {
+        let confirmed_overwrite = dialog
+            .confirmed_overwrite
+            .as_ref()
+            .is_some_and(|confirmed| fileops::same_path_ignore_case(confirmed, &dest));
+        if dest.exists() && !confirmed_overwrite {
             if let Some(dialog) = self.save_dialog.as_mut() {
                 dialog.confirmed_overwrite = Some(dest.clone());
             }
@@ -218,9 +217,10 @@ impl LumenApp {
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
                 match format {
-                    OutputFormat::Original => std::fs::copy(&source, &dest)
-                        .map(|_| ())
-                        .map_err(|err| anyhow!("写入 {} 失败：{err}", dest.display())),
+                    OutputFormat::Original => {
+                        fileops::atomic_copy(&source, &dest, confirmed_overwrite)
+                            .map_err(|err| anyhow!("写入 {} 失败：{err:#}", dest.display()))
+                    }
                     _ => {
                         let image = image.ok_or_else(|| anyhow!("当前图片不可用"))?;
                         let size = image.size(0);
@@ -231,8 +231,8 @@ impl LumenApp {
                             bytes,
                             options,
                         )?;
-                        std::fs::write(&dest, data)
-                            .map_err(|err| anyhow!("写入 {} 失败：{err}", dest.display()))
+                        fileops::atomic_write(&dest, &data, confirmed_overwrite)
+                            .map_err(|err| anyhow!("写入 {} 失败：{err:#}", dest.display()))
                     }
                 }
             });

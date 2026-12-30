@@ -278,7 +278,14 @@ impl LumenApp {
     }
 
     pub(super) fn copy_current_image(&mut self, cx: &mut Context<Self>) {
-        let Some(displayed) = self.displayed.as_ref() else {
+        let Some(target) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(displayed) = self
+            .displayed
+            .as_ref()
+            .filter(|displayed| displayed_matches_target(&displayed.path, Some(&target)))
+        else {
             return;
         };
         let frame_count = displayed.image.frame_count().max(1);
@@ -295,13 +302,24 @@ impl LumenApp {
             let bytes = image.as_bytes(frame).context("读取像素失败")?;
             let dib = fileops::clipboard_dib(width, height, bytes)?;
             let png = fileops::clipboard_png(width, height, bytes)?;
-            crate::platform::copy_image_to_clipboard(&dib, &png)
+            Ok::<_, anyhow::Error>((dib, png))
         });
+        let copied_path = target;
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.set_info_notice("已复制图片".into(), cx),
-                Err(err) => this.set_error_notice(format!("复制图片失败：{err:#}"), cx),
+            let _ = this.update(cx, |this, cx| {
+                if !this.displayed.as_ref().is_some_and(|displayed| {
+                    displayed_matches_target(&displayed.path, this.current_path())
+                        && paths_match(&displayed.path, &copied_path)
+                }) {
+                    return;
+                }
+                match result
+                    .and_then(|(dib, png)| crate::platform::copy_image_to_clipboard(&dib, &png))
+                {
+                    Ok(()) => this.set_info_notice("已复制图片".into(), cx),
+                    Err(err) => this.set_error_notice(format!("复制图片失败：{err:#}"), cx),
+                }
             });
         })
         .detach();
@@ -351,6 +369,7 @@ impl LumenApp {
             self.set_error_notice(message, cx);
             return;
         }
+        let selected_path = self.current_path().map(Path::to_path_buf);
         let removed = self.entries.iter().position(|entry| entry == &path);
         if let Some(entry) = self.cache.remove(&path) {
             self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
@@ -372,8 +391,10 @@ impl LumenApp {
             self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);
             return;
         };
+        let selection =
+            delete_selection_after_removal(&self.entries, index, &path, selected_path.as_deref());
         self.entries.remove(index);
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && matches!(selection, DeleteSelection::DeletedSelected(_)) {
             if let Some(displayed) = self.displayed.take() {
                 if !self.cache_uses_image(displayed.image.id) {
                     cx.drop_image(displayed.image, None);
@@ -414,8 +435,16 @@ impl LumenApp {
             cx.notify();
             return;
         }
-        let next = index.min(self.entries.len() - 1);
-        self.show_index(next, cx);
+        match selection {
+            DeleteSelection::DeletedSelected(Some(next)) => self.show_index(next, cx),
+            DeleteSelection::DeletedSelected(None) => {}
+            DeleteSelection::Preserve(Some(selected_index)) => {
+                self.index = selected_index;
+                self.ensure_visible_thumbs(cx);
+                cx.notify();
+            }
+            DeleteSelection::Preserve(None) => {}
+        }
         self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);
         cx.notify();
     }

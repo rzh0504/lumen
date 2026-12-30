@@ -8,6 +8,52 @@ pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub(super) fn displayed_matches_target(displayed: &Path, target: Option<&Path>) -> bool {
+    target.is_some_and(|target| paths_match(displayed, target))
+}
+
+pub(super) fn renamed_target_needs_decode(
+    renamed_path: &Path,
+    target: Option<&Path>,
+    displayed: Option<&Path>,
+) -> bool {
+    target.is_some_and(|target| paths_match(renamed_path, target))
+        && !displayed.is_some_and(|displayed| paths_match(renamed_path, displayed))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeleteSelection {
+    DeletedSelected(Option<usize>),
+    Preserve(Option<usize>),
+}
+
+pub(super) fn delete_selection_after_removal(
+    entries: &[PathBuf],
+    removed_index: usize,
+    deleted_path: &Path,
+    selected_path: Option<&Path>,
+) -> DeleteSelection {
+    let selected_deleted =
+        selected_path.is_some_and(|selected| paths_match(selected, deleted_path));
+    let remaining_count = entries.len().saturating_sub(1);
+    if selected_deleted {
+        let next = if remaining_count == 0 {
+            None
+        } else {
+            Some(removed_index.min(remaining_count - 1))
+        };
+        return DeleteSelection::DeletedSelected(next);
+    }
+    let selected_index = selected_path.and_then(|selected| {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != removed_index)
+            .position(|(_, entry)| paths_match(entry, selected))
+    });
+    DeleteSelection::Preserve(selected_index)
+}
+
 pub(super) fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -92,4 +138,97 @@ pub(super) fn empty_state(
         );
     }
     element
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_selection_preserves_a_newer_selection() {
+        let entries = vec![
+            PathBuf::from("a.png"),
+            PathBuf::from("b.png"),
+            PathBuf::from("c.png"),
+        ];
+        assert!(matches!(
+            delete_selection_after_removal(
+                &entries,
+                0,
+                Path::new("a.png"),
+                Some(Path::new("c.png"))
+            ),
+            DeleteSelection::Preserve(Some(1))
+        ));
+    }
+
+    #[test]
+    fn delete_selection_advances_when_deleted_item_is_selected() {
+        let entries = vec![
+            PathBuf::from("a.png"),
+            PathBuf::from("b.png"),
+            PathBuf::from("c.png"),
+        ];
+        assert!(matches!(
+            delete_selection_after_removal(
+                &entries,
+                1,
+                Path::new("b.png"),
+                Some(Path::new("b.png"))
+            ),
+            DeleteSelection::DeletedSelected(Some(1))
+        ));
+        assert!(matches!(
+            delete_selection_after_removal(
+                &entries[..1],
+                0,
+                Path::new("a.png"),
+                Some(Path::new("a.png"))
+            ),
+            DeleteSelection::DeletedSelected(None)
+        ));
+    }
+
+    #[test]
+    fn pending_external_target_is_preserved_when_another_path_is_deleted() {
+        let entries = vec![PathBuf::from("a.png"), PathBuf::from("b.png")];
+        assert!(matches!(
+            delete_selection_after_removal(
+                &entries,
+                0,
+                Path::new("a.png"),
+                Some(Path::new("outside.png"))
+            ),
+            DeleteSelection::Preserve(None)
+        ));
+    }
+
+    #[test]
+    fn pending_renamed_target_requires_decode_but_displayed_target_does_not() {
+        let path = Path::new("new.png");
+        assert!(renamed_target_needs_decode(
+            path,
+            Some(path),
+            Some(Path::new("old.png"))
+        ));
+        assert!(!renamed_target_needs_decode(path, Some(path), Some(path)));
+        assert!(!renamed_target_needs_decode(
+            path,
+            Some(Path::new("other.png")),
+            None
+        ));
+    }
+
+    #[test]
+    fn displayed_image_must_match_current_target() {
+        assert!(displayed_matches_target(
+            Path::new("same.png"),
+            Some(Path::new("same.png"))
+        ));
+        assert!(!displayed_matches_target(
+            Path::new("old.png"),
+            Some(Path::new("new.png"))
+        ));
+        assert!(!displayed_matches_target(Path::new("old.png"), None));
+    }
 }

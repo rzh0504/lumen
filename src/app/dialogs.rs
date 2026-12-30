@@ -4,10 +4,10 @@ use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton, MouseDownEvent, Stateful,
     Window, div, prelude::*, px, rgb,
 };
-use lumen::core::fileops;
+use lumen::core::{fileops, scan};
 
 use super::text_input::TextInput;
-use super::{LumenApp, display_name};
+use super::{LumenApp, display_name, renamed_target_needs_decode};
 use crate::theme::*;
 
 pub(super) struct RenameDialog {
@@ -120,8 +120,18 @@ impl LumenApp {
             let result = task.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
-                    this.apply_renamed_path(&path, &new_path);
+                    let was_pending_target = renamed_target_needs_decode(
+                        &path,
+                        this.target.as_deref(),
+                        this.displayed
+                            .as_ref()
+                            .map(|displayed| displayed.path.as_path()),
+                    );
+                    this.apply_renamed_path(&path, &new_path, cx);
                     this.rename_dialog = None;
+                    if was_pending_target {
+                        this.open_path(new_path.clone(), cx);
+                    }
                     this.set_info_notice(format!("已重命名为 {}", display_name(&new_path)), cx);
                     cx.defer(move |cx| {
                         let _ = window_handle.update(cx, |this, window, cx| {
@@ -148,11 +158,28 @@ impl LumenApp {
         }
     }
 
-    fn apply_renamed_path(&mut self, old: &Path, new: &Path) {
+    fn apply_renamed_path(&mut self, old: &Path, new: &Path, cx: &mut Context<LumenApp>) {
         for entry in &mut self.entries {
             if entry == old {
                 *entry = new.to_path_buf();
             }
+        }
+        if self.entries.iter().any(|entry| entry == new) {
+            let selected = self.target.as_ref().map(|selected| {
+                if selected == old {
+                    new.to_path_buf()
+                } else {
+                    selected.clone()
+                }
+            });
+            scan::sort_paths_naturally(&mut self.entries);
+            if let Some(index) = selected
+                .as_ref()
+                .and_then(|selected| self.entries.iter().position(|entry| entry == selected))
+            {
+                self.index = index;
+            }
+            self.ensure_visible_thumbs(cx);
         }
         if self.target.as_deref() == Some(old) {
             self.target = Some(new.to_path_buf());

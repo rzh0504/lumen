@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -74,7 +76,52 @@ pub fn wallpaper_bmp(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Case-insensitive path comparison used for Windows path identity checks.
+/// Atomically writes bytes through a temporary file in the destination directory.
+pub fn atomic_write(path: &Path, data: &[u8], replace: bool) -> Result<()> {
+    atomic_write_with(path, replace, |file| file.write_all(data))
+}
+
+fn atomic_write_with(
+    path: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("创建目标文件夹失败：{}", parent.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("创建临时文件失败：{}", parent.display()))?;
+    write(temp.as_file_mut())
+        .and_then(|_| temp.as_file().sync_all())
+        .with_context(|| format!("写入临时文件失败：{}", temp.path().display()))?;
+    persist_temp(temp, path, replace)
+}
+
+pub fn atomic_copy(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    atomic_write_with(destination, replace, |output| {
+        let mut input = File::open(source)?;
+        std::io::copy(&mut input, output)?;
+        Ok(())
+    })
+}
+
+fn persist_temp(temp: tempfile::NamedTempFile, destination: &Path, replace: bool) -> Result<()> {
+    if replace {
+        temp.persist(destination)
+            .map(|_| ())
+            .map_err(|err| err.error)
+            .with_context(|| format!("替换目标文件失败：{}", destination.display()))
+    } else {
+        temp.persist_noclobber(destination)
+            .map(|_| ())
+            .map_err(|err| err.error)
+            .with_context(|| format!("目标文件已存在或无法创建：{}", destination.display()))
+    }
+}
+
 pub fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
     let normalize = |path: &Path| {
         let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
@@ -154,6 +201,63 @@ mod tests {
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
         assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn atomic_write_creates_and_replaces_only_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("output.dat");
+
+        atomic_write(&destination, b"first", false).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        assert!(atomic_write(&destination, b"blocked", false).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+
+        atomic_write(&destination, b"replacement", true).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn atomic_copy_preserves_source_and_obeys_overwrite_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.dat");
+        let destination = dir.path().join("destination.dat");
+        std::fs::write(&source, b"source bytes").unwrap();
+        std::fs::write(&destination, b"existing bytes").unwrap();
+
+        assert!(atomic_copy(&source, &destination, false).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing bytes");
+        atomic_copy(&source, &destination, true).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"source bytes");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("output.dat");
+        std::fs::write(&destination, b"keep me").unwrap();
+
+        let result = atomic_write_with(&destination, true, |_file| {
+            Err(std::io::Error::other("simulated write failure"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn no_clobber_persist_rejects_destination_created_after_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("output.dat");
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(&destination, b"created concurrently").unwrap();
+
+        assert!(persist_temp(temp, &destination, false).is_err());
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"created concurrently"
+        );
     }
 
     #[test]

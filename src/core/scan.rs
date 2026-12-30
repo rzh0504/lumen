@@ -33,6 +33,10 @@ fn natural_key(name: &str) -> Vec<char> {
     name.chars().flat_map(char::to_lowercase).collect()
 }
 
+pub fn sort_paths_naturally(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     natural_cmp_chars(&natural_key(a), &natural_key(b))
 }
@@ -99,6 +103,19 @@ mod tests {
         assert_eq!(names, ["img1.png", "img02.png", "img2.png", "img10.png"]);
         assert_eq!(natural_cmp("a01b", "a1b"), Ordering::Less);
         assert_eq!(natural_cmp("cat", "Cat"), Ordering::Equal);
+    }
+
+    #[test]
+    fn sorts_paths_naturally() {
+        let mut paths = vec![
+            PathBuf::from("photo10.png"),
+            PathBuf::from("photo2.png"),
+            PathBuf::from("photo1.png"),
+        ];
+        sort_paths_naturally(&mut paths);
+        assert_eq!(paths[0], PathBuf::from("photo1.png"));
+        assert_eq!(paths[1], PathBuf::from("photo2.png"));
+        assert_eq!(paths[2], PathBuf::from("photo10.png"));
     }
 
     #[test]
