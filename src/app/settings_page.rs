@@ -433,17 +433,21 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(page_header("浏览", "缩放、无边框模式与加载"))
-        .child(section_label("模式"))
+        .child(page_header("浏览", "设置图片的显示方式、缩放和加载行为"))
+        .child(section_label("显示"))
         .child(group(vec![
             row(
                 "缩略图栏",
-                "自动模式下，鼠标靠近图片底部时显示。固定模式会为缩略图留出空间。",
+                match app.settings.filmstrip {
+                    FilmstripMode::Auto => "鼠标靠近图片底部时显示缩略图。",
+                    FilmstripMode::Pinned => "在图片下方为缩略图留出固定空间。",
+                    FilmstripMode::Hidden => "隐藏缩略图，可从标题栏重新开启。",
+                },
                 super::segmented("set-filmstrip", 26.0, filmstrip_options),
             ),
             row(
-                "无边框贴图模式",
-                "打开图片时直接显示为无边框透明贴图窗口；可按 F10 或 Esc 临时切回普通窗口",
+                "默认以无边框贴图打开",
+                "按 F10 或 Esc 可临时切回普通窗口。",
                 toggle(
                     "set-borderless-mode",
                     borderless_mode,
@@ -456,13 +460,13 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(section_label("缩放"))
         .child(group(vec![
             row(
-                "打开图片时的默认缩放",
-                "切换图片时使用适应窗口或 100% 实际大小",
+                "默认缩放",
+                "打开或切换图片时使用此比例。",
                 super::segmented("set-default-zoom", 26.0, zoom_options),
             ),
             row(
-                "适应窗口时允许放大超过 100%",
-                "关闭时小图按 100% 显示；开启后小图会被放大铺满窗口",
+                "允许放大小图",
+                "适应窗口时，允许小图放大到 100% 以上。",
                 toggle(
                     "set-fit-upscale",
                     allow_upscale,
@@ -473,7 +477,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             ),
             row(
                 "显示缩放提示",
-                "缩放操作后短暂显示当前百分比；无边框模式始终在顶部信息中显示",
+                "缩放后短暂显示比例。贴图模式下可在顶部查看。",
                 toggle(
                     "set-zoom-osd",
                     zoom_osd,
@@ -484,7 +488,11 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             ),
             row(
                 "拖动与缩放画质",
-                "超大图放大后：自动在拖动/缩放时使用预览层、停下后恢复高清瓦片；高画质始终高清；流畅始终使用预览层",
+                match interaction_quality {
+                    InteractionQuality::Auto => "拖动或缩放大图时使用预览，停下后恢复高清。",
+                    InteractionQuality::High => "优先显示大图细节，拖动或缩放时可能较慢。",
+                    InteractionQuality::Smooth => "优先使用预览图，放大后细节可能较少。",
+                },
                 super::segmented("set-interaction-quality", 26.0, quality_options),
             ),
         ]))
@@ -492,7 +500,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(group(vec![
             row(
                 "预加载相邻图片",
-                "在后台提前解码前后各一张，切换时更快",
+                "在后台加载前后各一张图片，加快切换速度。",
                 toggle(
                     "set-preload",
                     preload,
@@ -503,7 +511,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             ),
             row(
                 "自动播放动图",
-                "自动播放 GIF、WebP、APNG 与 WebM 动画",
+                "支持 GIF、WebP、APNG 和 WebM。",
                 toggle(
                     "set-autoplay",
                     autoplay,
@@ -545,8 +553,10 @@ fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(section_label("内存缓存"))
         .child(group(vec![row(
             "解码缓存上限",
-            "保留已解码图片的内存预算，动图按帧数计入；超出后按最近使用顺序淘汰",
-            super::segmented("set-cache-budget", 26.0, cache_options),
+            "动图按帧计入。超出上限时，先清除最久未查看的图片。",
+            super::segmented("set-cache-budget", 26.0, cache_options)
+                .max_w_full()
+                .flex_wrap(),
         )]))
         .child(section_label("缩略图"))
         .child(group(vec![row(
@@ -721,7 +731,7 @@ fn about_section(app: &LumenApp, cx: &mut Context<LumenApp>) -> Div {
         "检查更新"
     };
     let shortcuts: [(&str, &str); 18] = [
-        ("打开文件", "Ctrl+O"),
+        ("打开图片", "Ctrl+O"),
         ("打开文件夹", "Ctrl+Shift+O"),
         ("打开设置", "Ctrl+,"),
         ("上一张 / 下一张", "← → / Space"),
@@ -744,13 +754,10 @@ fn about_section(app: &LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .flex()
         .flex_col()
         .child(page_header("关于", "版本信息与快捷键"))
-        .child(section_label("Lumen"))
+        .child(section_label("版本"))
         .child(group(vec![row(
             "Lumen",
-            format!(
-                "版本 {} · Windows 优先的看图工具",
-                env!("CARGO_PKG_VERSION")
-            ),
+            format!("Windows 看图工具 · v{}", env!("CARGO_PKG_VERSION")),
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette().text_muted))
@@ -810,7 +817,7 @@ fn page_header(title: &'static str, subtitle: &'static str) -> Div {
         .child(
             div()
                 .text_size(px(13.))
-                .text_color(rgb(palette().text_muted))
+                .text_color(rgb(palette().text_secondary))
                 .child(subtitle),
         )
 }
@@ -943,6 +950,13 @@ fn toggle(id: &'static str, on: bool, on_click: ClickHandler) -> Stateful<Div> {
             palette().border_strong
         }))
         .cursor_pointer()
+        .hover(move |style| {
+            if on {
+                style.bg(rgb(palette().accent_hover))
+            } else {
+                style.border_color(rgb(palette().text_secondary))
+            }
+        })
         .on_click(on_click)
         .child(
             div()
