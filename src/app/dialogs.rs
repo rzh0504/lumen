@@ -7,7 +7,7 @@ use gpui::{
 use lumen::core::{fileops, scan};
 
 use super::text_input::TextInput;
-use super::{LumenApp, display_name, renamed_target_needs_decode};
+use super::{LumenApp, display_name, paths_match};
 use crate::theme::*;
 
 pub(super) struct RenameDialog {
@@ -120,17 +120,23 @@ impl LumenApp {
             let result = task.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
-                    let was_pending_target = renamed_target_needs_decode(
-                        &path,
-                        this.target.as_deref(),
-                        this.displayed
+                    let needs_decode = this
+                        .target
+                        .as_deref()
+                        .is_some_and(|target| paths_match(target, &path))
+                        && !this
+                            .displayed
                             .as_ref()
-                            .map(|displayed| displayed.path.as_path()),
-                    );
+                            .is_some_and(|displayed| paths_match(&displayed.path, &path));
                     this.apply_renamed_path(&path, &new_path, cx);
                     this.rename_dialog = None;
-                    if was_pending_target {
-                        this.open_path(new_path.clone(), cx);
+                    if needs_decode
+                        && let Some(index) = this
+                            .entries
+                            .iter()
+                            .position(|entry| paths_match(entry, &new_path))
+                    {
+                        this.show_index(index, cx);
                     }
                     this.set_info_notice(format!("已重命名为 {}", display_name(&new_path)), cx);
                     cx.defer(move |cx| {

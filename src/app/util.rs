@@ -12,15 +12,6 @@ pub(super) fn displayed_matches_target(displayed: &Path, target: Option<&Path>) 
     target.is_some_and(|target| paths_match(displayed, target))
 }
 
-pub(super) fn renamed_target_needs_decode(
-    renamed_path: &Path,
-    target: Option<&Path>,
-    displayed: Option<&Path>,
-) -> bool {
-    target.is_some_and(|target| paths_match(renamed_path, target))
-        && !displayed.is_some_and(|displayed| paths_match(renamed_path, displayed))
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum DeleteSelection {
     DeletedSelected(Option<usize>),
@@ -200,22 +191,6 @@ mod tests {
                 Some(Path::new("outside.png"))
             ),
             DeleteSelection::Preserve(None)
-        ));
-    }
-
-    #[test]
-    fn pending_renamed_target_requires_decode_but_displayed_target_does_not() {
-        let path = Path::new("new.png");
-        assert!(renamed_target_needs_decode(
-            path,
-            Some(path),
-            Some(Path::new("old.png"))
-        ));
-        assert!(!renamed_target_needs_decode(path, Some(path), Some(path)));
-        assert!(!renamed_target_needs_decode(
-            path,
-            Some(Path::new("other.png")),
-            None
         ));
     }
 
