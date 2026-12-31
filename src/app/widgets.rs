@@ -114,6 +114,33 @@ pub(super) fn segmented(
         )
 }
 
+struct Tooltip(gpui::SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px((viewport_size(window).width - 24.).clamp(80., 560.)))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(5.))
+            .bg(rgb(palette().surface_elevated))
+            .border_1()
+            .border_color(rgb(palette().border_strong))
+            .shadow_md()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(palette().text))
+            .child(self.0.clone())
+    }
+}
+
+pub(super) fn hint(
+    text: impl Into<gpui::SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
+}
+
 pub(super) fn icon_button(
     id: &'static str,
     icon: &'static str,
@@ -121,20 +148,23 @@ pub(super) fn icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(28.))
-        .rounded(px(4.))
+        .size(px(30.))
+        .flex_none()
+        .rounded(px(5.))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .occlude()
+        .text_color(rgb(palette().text))
         .hover(|style| style.bg(rgb(palette().surface_hover)))
+        .active(|style| style.bg(rgb(palette().surface_active)))
         .on_click(on_click)
         .child(
             svg()
                 .path(icon)
-                .size(px(15.))
-                .text_color(rgb(palette().text_secondary)),
+                .size(px(16.))
+                .text_color(rgb(palette().text)),
         )
 }
 

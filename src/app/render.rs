@@ -5,38 +5,91 @@ impl LumenApp {
 
     fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let is_maximized = window.is_maximized();
+        let width = viewport_size(window).width;
+        let path = self.current_path().filter(|_| !self.settings_open);
         let title_text = if self.settings_open {
-            "设置".to_string()
+            "设置".to_owned()
         } else {
-            self.target
-                .as_ref()
-                .or_else(|| self.displayed.as_ref().map(|displayed| &displayed.path))
-                .map(|path| display_name(path))
-                .unwrap_or_else(|| "Lumen".into())
+            path.map(display_name).unwrap_or_else(|| "Lumen".into())
         };
-
-        let left = if self.settings_open {
-            div().flex().items_center().child(icon_button(
-                "title-back",
-                ICON_CHEVRON_LEFT,
-                cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
-            ))
+        let mut left = div().flex().items_center().gap(px(3.)).flex_none();
+        if self.settings_open {
+            left = left.child(
+                icon_button(
+                    "title-back",
+                    ICON_CHEVRON_LEFT,
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
+                )
+                .tooltip(hint("返回看图  Esc")),
+            );
         } else if let Some(editor) = self.editor.as_ref() {
-            div().flex().items_center().h_full().pl(px(6.)).child(
+            left = left.child(
                 div()
+                    .pl(px(6.))
                     .text_size(px(12.5))
                     .text_color(rgb(palette().text_secondary))
                     .child(format!("编辑中 · {}", editor.active_tool_label())),
-            )
+            );
         } else {
-            div().flex().items_center().child(icon_button(
-                "title-menu",
-                ICON_MORE,
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.toggle_main_menu(cx);
-                }),
-            ))
-        };
+            left = left.child(
+                icon_button(
+                    "title-menu",
+                    ICON_MORE,
+                    cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_main_menu(cx)),
+                )
+                .when(self.is_menu_open(), |el| el.bg(rgb(palette().surface_active)))
+                .tooltip(hint("打开文件、文件夹或设置")),
+            );
+            if width >= 400.
+                && let Some(image) = &self.displayed
+            {
+                let ready = self.target.as_ref() == Some(&image.path);
+                let editable = image.image.frame_count() == 1;
+                left = left
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx(px(4.))
+                            .bg(rgb(palette().border_strong)),
+                    )
+                    .child(
+                        icon_button(
+                            "title-edit",
+                            ICON_PENCIL,
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if ready && editable {
+                                    this.open_editor(editor::EditTool::None, window, cx);
+                                }
+                            }),
+                        )
+                        .when(width >= 600., |el| {
+                            el.w(px(62.)).gap(px(5.)).text_size(px(12.5)).child("编辑")
+                        })
+                        .when(!ready || !editable, |el| el.opacity(0.45).cursor_default())
+                        .tooltip(hint(if !ready {
+                            "图片加载中"
+                        } else if !editable {
+                            "暂不支持编辑动图或多帧图片"
+                        } else {
+                            "编辑图片  Ctrl+E"
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "title-sticker",
+                            ICON_PIN,
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if ready {
+                                    this.toggle_borderless(window, cx);
+                                }
+                            }),
+                        )
+                        .when(!ready, |el| el.opacity(0.45).cursor_default())
+                        .tooltip(hint("无边框贴图  F10")),
+                    );
+            }
+        }
 
         let mut right = div().flex().items_center().h_full();
         right = right
@@ -88,25 +141,34 @@ impl LumenApp {
             .pl(px(8.))
             .window_control_area(WindowControlArea::Drag)
             .child(left)
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .max_w(px(360.))
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(rgb(palette().text_secondary))
-                            .child(title_text),
-                    ),
-            )
+            .when(width >= 340., |bar| {
+                // Reserve matching gutters for the actions and native caption controls.
+                let gutter = if width >= 600. { 180. } else { 146. };
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(px(gutter))
+                        .right(px(gutter))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("title-filename")
+                                .min_w(px(0.))
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(rgb(palette().text))
+                                .when_some(path, |el, path| {
+                                    el.tooltip(hint(path.display().to_string()))
+                                })
+                                .child(title_text),
+                        ),
+                )
+            })
             .child(right)
     }
 

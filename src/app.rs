@@ -92,7 +92,7 @@ actions!(
     ]
 );
 
-pub(super) const TITLEBAR_HEIGHT: f32 = 44.0;
+pub(super) const TITLEBAR_HEIGHT: f32 = 40.0;
 pub(super) const BOTTOM_BAR_HEIGHT: f32 = 52.0;
 pub(super) const FILMSTRIP_HEIGHT: f32 = 60.0;
 const ZOOM_KEY_FACTOR: f32 = 1.25;
