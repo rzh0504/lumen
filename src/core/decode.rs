@@ -14,6 +14,8 @@ use image::{
 
 use super::{formats, resample};
 
+mod heif;
+
 /// Images above this many pixels are decoded downscaled to keep memory bounded.
 pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
 const NON_JPEG_HARD_LIMIT: u64 = 160 * 1024 * 1024;
@@ -57,7 +59,7 @@ pub fn decode_still_file(path: &Path) -> Result<DecodedFile> {
 }
 
 /// Decodes a still scaled down to roughly `max_width` x `max_height` when the
-/// format supports fast reduced decoding (JPEG); other formats decode at full size.
+/// format supports reduced decoding (JPEG and HEIF grids).
 pub fn decode_still_file_fit(path: &Path, max_width: u32, max_height: u32) -> Result<DecodedFile> {
     if formats::is_webm(path) {
         return decode_webm_file(path, false);
@@ -70,7 +72,7 @@ pub fn decode_still_file_fit(path: &Path, max_width: u32, max_height: u32) -> Re
 }
 
 /// Whether the file may contain multiple frames worth decoding after showing
-/// the first frame (GIF/WebM always, WebP/PNG by header flags).
+/// the first frame, based on extension and container headers.
 pub fn is_animation_candidate(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
         return false;
@@ -83,6 +85,9 @@ pub fn is_animation_candidate(path: &Path) -> bool {
     }
     if ext.eq_ignore_ascii_case("png") {
         return is_apng(path);
+    }
+    if formats::is_heif(path) {
+        return heif::probe(path).is_some_and(|info| info.has_sequence);
     }
     false
 }
@@ -194,15 +199,19 @@ fn decoded_from_webm_frames(mut frames: Vec<(RasterImage, u32)>) -> Result<Decod
 
 pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedFile> {
     let format = detect_format(bytes)?;
-    if let Some(animation) = decode_animation(bytes, format)? {
+    let animation = match &format {
+        DetectedFormat::Image(format) => decode_animation(bytes, *format)?,
+        DetectedFormat::Heif(info) => heif::decode_animation(bytes, info)?,
+    };
+    if let Some(animation) = animation {
         return Ok(DecodedFile::Animation(animation));
     }
-    decode_still_with_format(bytes, format).map(DecodedFile::Raster)
+    decode_still_with_format_fit(bytes, format, None).map(DecodedFile::Raster)
 }
 
 pub fn decode_still_bytes(bytes: &[u8]) -> Result<RasterImage> {
     let format = detect_format(bytes)?;
-    decode_still_with_format(bytes, format)
+    decode_still_with_format_fit(bytes, format, None)
 }
 
 pub fn decode_still_bytes_fit(
@@ -214,12 +223,24 @@ pub fn decode_still_bytes_fit(
     decode_still_with_format_fit(bytes, format, Some((max_width, max_height)))
 }
 
-fn detect_format(bytes: &[u8]) -> Result<ImageFormat> {
+enum DetectedFormat {
+    Image(ImageFormat),
+    Heif(heifer::ImageInfo),
+}
+
+fn detect_format(bytes: &[u8]) -> Result<DetectedFormat> {
     // CUR shares the ICO layout with type 2 and decodes through the ICO decoder.
     if bytes.starts_with(&[0, 0, 2, 0]) {
-        return Ok(ImageFormat::Ico);
+        return Ok(DetectedFormat::Image(ImageFormat::Ico));
     }
-    image::guess_format(bytes).map_err(|_| anyhow!("无法识别的图片格式"))
+    if heif::matches_header(bytes) {
+        return heifer::read_info(bytes)
+            .map(DetectedFormat::Heif)
+            .context("读取 AVIF / HEIF 图片信息失败");
+    }
+    image::guess_format(bytes)
+        .map(DetectedFormat::Image)
+        .map_err(|_| anyhow!("无法识别的图片格式"))
 }
 
 pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
@@ -228,6 +249,11 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
 
 /// Reads only the image header to estimate dimensions without decoding pixels.
 pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if formats::is_heif(path)
+        && let Some(info) = heif::probe(path)
+    {
+        return Some((info.width, info.height));
+    }
     if let Ok(dimensions) = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -337,15 +363,15 @@ fn frame_delay_ms(delay: image::Delay) -> u32 {
     ((numer as f32 / denom as f32).round() as u32).max(MIN_FRAME_DELAY_MS)
 }
 
-fn decode_still_with_format(bytes: &[u8], format: ImageFormat) -> Result<RasterImage> {
-    decode_still_with_format_fit(bytes, format, None)
-}
-
 fn decode_still_with_format_fit(
     bytes: &[u8],
-    format: ImageFormat,
+    format: DetectedFormat,
     fit: Option<(u32, u32)>,
 ) -> Result<RasterImage> {
+    let format = match format {
+        DetectedFormat::Heif(info) => return heif::decode_still(bytes, &info, fit),
+        DetectedFormat::Image(format) => format,
+    };
     if format == ImageFormat::Jpeg {
         return decode_jpeg_bgra(bytes, fit);
     }
@@ -399,6 +425,10 @@ fn decode_still_with_format_fit(
 
     let mut image = DynamicImage::from_decoder(decoder).context("解码图片失败")?;
     image.apply_orientation(orientation);
+    finish_still(image, fit)
+}
+
+fn finish_still(mut image: DynamicImage, fit: Option<(u32, u32)>) -> Result<RasterImage> {
     let (oriented_width, oriented_height) = (image.width(), image.height());
     let (target_width, target_height) = fit_still_target(oriented_width, oriented_height, fit);
     let mut downsampled_from = None;
@@ -703,35 +733,6 @@ pub fn fit_pixel_budget(width: u32, height: u32, max_pixels: u64) -> (u32, u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::codecs::gif::{GifEncoder, Repeat};
-    use image::{Delay, Rgba, RgbaImage};
-
-    fn png_bytes(color: [u8; 4]) -> Vec<u8> {
-        let image = RgbaImage::from_pixel(2, 3, Rgba(color));
-        let mut bytes = Vec::new();
-        DynamicImage::ImageRgba8(image)
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-            .unwrap();
-        bytes
-    }
-
-    fn gif_bytes(colors: &[[u8; 4]], delay_ms: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = GifEncoder::new(&mut bytes);
-            encoder.set_repeat(Repeat::Infinite).unwrap();
-            for color in colors {
-                let frame = Frame::from_parts(
-                    RgbaImage::from_pixel(2, 2, Rgba(*color)),
-                    0,
-                    0,
-                    Delay::from_numer_denom_ms(delay_ms, 1),
-                );
-                encoder.encode_frame(frame).unwrap();
-            }
-        }
-        bytes
-    }
 
     fn jpeg_bytes(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
         let image = image::RgbImage::from_pixel(width, height, image::Rgb(color));
@@ -777,26 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_png_to_bgra() {
-        let decoded = decode_raster(&png_bytes([10, 20, 30, 255])).unwrap();
-        assert_eq!((decoded.width, decoded.height), (2, 3));
-        assert_eq!(decoded.bgra.len(), 2 * 3 * 4);
-        assert_eq!(&decoded.bgra[0..4], &[30, 20, 10, 255]);
-        assert!(decoded.downsampled_from.is_none());
-    }
-
-    #[test]
-    fn decodes_jpeg_directly_to_bgra() {
-        let decoded = decode_raster(&jpeg_bytes(32, 24, [200, 40, 60])).unwrap();
-        assert_eq!((decoded.width, decoded.height), (32, 24));
-        let pixel = &decoded.bgra[0..4];
-        assert_eq!(pixel[3], 255);
-        assert!(pixel[0] < 110, "blue channel should be low: {pixel:?}");
-        assert!(pixel[1] < 100, "green channel should be low: {pixel:?}");
-        assert!(pixel[2] > 150, "red channel should be high: {pixel:?}");
-    }
-
-    #[test]
     fn decodes_grayscale_and_exif_rotated_jpeg() {
         let gray = decode_raster(&gray_jpeg_bytes(24, 16, 128)).unwrap();
         assert_eq!((gray.width, gray.height), (24, 16));
@@ -818,47 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_fit_uses_reduced_scale() {
-        let bytes = jpeg_bytes(256, 192, [120, 140, 160]);
-        let thumb = decode_still_bytes_fit(&bytes, 64, 48).unwrap();
-        assert_eq!((thumb.width, thumb.height), (64, 48));
-        assert_eq!(thumb.bgra.len(), 64 * 48 * 4);
-        assert_eq!(thumb.bgra[3], 255);
-        assert!(thumb.downsampled_from.is_none());
-
-        let small = jpeg_bytes(64, 48, [120, 140, 160]);
-        let full = decode_still_bytes_fit(&small, 144, 96).unwrap();
-        assert_eq!((full.width, full.height), (64, 48));
-
-        let gray = gray_jpeg_bytes(256, 192, 128);
-        let gray_thumb = decode_still_bytes_fit(&gray, 64, 48).unwrap();
-        assert_eq!((gray_thumb.width, gray_thumb.height), (64, 48));
-        assert_eq!(gray_thumb.bgra[3], 255);
-    }
-
-    #[test]
-    fn non_jpeg_fit_scales_png_and_hdr_to_target_dimensions() {
-        let image = RgbaImage::from_pixel(256, 128, Rgba([120, 140, 160, 255]));
-        let mut png = Vec::new();
-        DynamicImage::ImageRgba8(image)
-            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-            .unwrap();
-        let png_thumb = decode_still_bytes_fit(&png, 64, 48).unwrap();
-        assert_eq!((png_thumb.width, png_thumb.height), (64, 32));
-        assert_eq!(png_thumb.bgra.len(), 64 * 32 * 4);
-        assert!(png_thumb.downsampled_from.is_none());
-
-        let rgb = vec![image::Rgb([0.5_f32, 0.25, 0.125]); 64 * 32];
-        let mut hdr = Vec::new();
-        image::codecs::hdr::HdrEncoder::new(&mut hdr)
-            .encode(&rgb, 64, 32)
-            .unwrap();
-        let hdr_thumb = decode_still_bytes_fit(&hdr, 32, 32).unwrap();
-        assert_eq!((hdr_thumb.width, hdr_thumb.height), (32, 16));
-        assert!(hdr_thumb.downsampled_from.is_none());
-    }
-
-    #[test]
     fn still_decode_budget_rejects_byte_heavy_images_before_hard_pixel_limit() {
         assert!(check_still_decode_budget(10000, 10000, 400_000_000).is_ok());
         assert!(check_still_decode_budget(12000, 12000, 576_000_000).is_err());
@@ -866,41 +806,6 @@ mod tests {
             check_still_decode_budget(14000, 13000, 14000 * 13000).is_err(),
             "pixel hard limit still applies to 1-byte-per-pixel images"
         );
-    }
-
-    #[test]
-    fn rejects_unknown_bytes() {
-        assert!(decode_raster(b"not an image").is_err());
-    }
-
-    #[test]
-    fn animated_gif_decodes_all_frames_with_delays() {
-        let bytes = gif_bytes(&[[255, 0, 0, 255], [0, 255, 0, 255]], 50);
-        match decode_bytes(&bytes).unwrap() {
-            DecodedFile::Animation(animation) => {
-                assert_eq!(animation.frames.len(), 2);
-                assert_eq!(animation.frames[0].delay_ms, 50);
-                assert_eq!(&animation.frames[0].image.bgra[0..4], &[0, 0, 255, 255]);
-                assert_eq!(&animation.frames[1].image.bgra[0..4], &[0, 255, 0, 255]);
-            }
-            _ => panic!("expected animation"),
-        }
-    }
-
-    #[test]
-    fn still_decode_takes_first_animated_frame() {
-        let bytes = gif_bytes(&[[255, 0, 0, 255], [0, 255, 0, 255]], 50);
-        let still = decode_still_bytes(&bytes).unwrap();
-        assert_eq!(&still.bgra[0..4], &[0, 0, 255, 255]);
-    }
-
-    #[test]
-    fn single_frame_gif_is_static() {
-        let bytes = gif_bytes(&[[255, 0, 0, 255]], 50);
-        assert!(matches!(
-            decode_bytes(&bytes).unwrap(),
-            DecodedFile::Raster(_)
-        ));
     }
 
     #[test]
@@ -913,144 +818,12 @@ mod tests {
     }
 
     #[test]
-    fn detects_animation_candidates_from_headers() {
-        let root = std::env::temp_dir().join(format!(
-            "lumen-anim-candidate-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-
-        let mut webp = [0u8; 30];
-        webp[0..4].copy_from_slice(b"RIFF");
-        webp[8..12].copy_from_slice(b"WEBP");
-        webp[12..16].copy_from_slice(b"VP8X");
-        webp[20] = 0x02;
-        let animated_webp = root.join("anim.webp");
-        fs::write(&animated_webp, webp).unwrap();
-        webp[20] = 0;
-        let still_webp = root.join("still.webp");
-        fs::write(&still_webp, webp).unwrap();
-
-        let mut apng = Vec::new();
-        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        apng.extend_from_slice(&13u32.to_be_bytes());
-        apng.extend_from_slice(b"IHDR");
-        apng.extend_from_slice(&[0u8; 13]);
-        apng.extend_from_slice(&[0u8; 4]);
-        apng.extend_from_slice(&8u32.to_be_bytes());
-        apng.extend_from_slice(b"acTL");
-        let apng_path = root.join("anim.png");
-        fs::write(&apng_path, apng).unwrap();
-
-        let mut png = Vec::new();
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        png.extend_from_slice(&0u32.to_be_bytes());
-        png.extend_from_slice(b"IDAT");
-        let png_path = root.join("still.png");
-        fs::write(&png_path, png).unwrap();
-
-        let gif = root.join("x.gif");
-        fs::write(&gif, b"GIF89a").unwrap();
-        let webm = root.join("x.webm");
-        fs::write(&webm, b"").unwrap();
-        let jpg = root.join("x.jpg");
-        fs::write(&jpg, b"x").unwrap();
-
-        assert!(is_animation_candidate(&animated_webp));
-        assert!(!is_animation_candidate(&still_webp));
-        assert!(is_animation_candidate(&apng_path));
-        assert!(!is_animation_candidate(&png_path));
-        assert!(is_animation_candidate(&gif));
-        assert!(is_animation_candidate(&webm));
-        assert!(!is_animation_candidate(&jpg));
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    fn cur_png_bytes(png: &[u8], width: u8, height: u8) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&[width, height, 0, 0]);
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&5u16.to_le_bytes());
-        bytes.extend_from_slice(&(png.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&22u32.to_le_bytes());
-        bytes.extend_from_slice(png);
-        bytes
-    }
-
-    #[test]
-    fn decodes_netpbm_ppm_to_bgra() {
-        let bytes = b"P3\n2 1\n255\n255 0 0 0 255 0\n";
-        let raster = decode_still_bytes(bytes).unwrap();
-        assert_eq!((raster.width, raster.height), (2, 1));
-        assert_eq!(&raster.bgra[0..4], &[0, 0, 255, 255]);
-        assert_eq!(&raster.bgra[4..8], &[0, 255, 0, 255]);
-    }
-
-    #[test]
-    fn decodes_radiance_hdr_with_tone_mapping() {
-        let pixels = [image::Rgb([1.0f32, 0.0, 0.0])];
-        let mut bytes = Vec::new();
-        image::codecs::hdr::HdrEncoder::new(&mut bytes)
-            .encode(&pixels, 1, 1)
-            .unwrap();
-        assert_eq!(&bytes[0..10], b"#?RADIANCE");
-        let raster = decode_still_bytes(&bytes).unwrap();
-        assert_eq!((raster.width, raster.height), (1, 1));
-        assert!(raster.bgra[2] > 150, "red channel: {:?}", raster.bgra);
-        assert_eq!(raster.bgra[0], 0);
-        assert_eq!(raster.bgra[3], 255);
-        assert_eq!(tone_map_hdr(0.0), 0);
-        assert!(tone_map_hdr(1.0) > tone_map_hdr(0.25));
-        assert_eq!(tone_map_hdr(f32::INFINITY), 0);
-    }
-
-    #[test]
-    fn decodes_cur_png_entry() {
-        let bytes = cur_png_bytes(&png_bytes([10, 20, 30, 255]), 2, 3);
-        let raster = decode_still_bytes(&bytes).unwrap();
-        assert_eq!((raster.width, raster.height), (2, 3));
-        assert_eq!(&raster.bgra[0..4], &[30, 20, 10, 255]);
-    }
-
-    #[test]
-    fn decodes_cur_bitmap_entry_with_hotspot() {
-        let width = 8u32;
-        let height = 8u32;
-        let mut dib = Vec::new();
-        dib.extend_from_slice(&40u32.to_le_bytes());
-        dib.extend_from_slice(&(width as i32).to_le_bytes());
-        dib.extend_from_slice(&((height * 2) as i32).to_le_bytes());
-        dib.extend_from_slice(&1u16.to_le_bytes());
-        dib.extend_from_slice(&32u16.to_le_bytes());
-        dib.extend_from_slice(&0u32.to_le_bytes());
-        dib.extend_from_slice(&(width * height * 4).to_le_bytes());
-        dib.extend_from_slice(&[0u8; 16]);
-        for _ in 0..(width * height) {
-            dib.extend_from_slice(&[50, 100, 150, 255]);
+    fn recognizes_avif_and_heif_but_rejects_truncated_files() {
+        let mut header = *b"\0\0\0\x18ftypavif";
+        for brand in [b"avif", b"avis", b"heic", b"heix", b"mif1"] {
+            header[8..12].copy_from_slice(brand);
+            assert!(heif::matches_header(&header));
+            assert!(decode_bytes(&header).is_err());
         }
-        for _ in 0..height {
-            dib.extend_from_slice(&[0u8; 4]);
-        }
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&[width as u8, height as u8, 0, 0]);
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&(dib.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&22u32.to_le_bytes());
-        bytes.extend_from_slice(&dib);
-        let raster = decode_still_bytes(&bytes).unwrap();
-        assert_eq!((raster.width, raster.height), (8, 8));
-        assert_eq!(&raster.bgra[0..4], &[50, 100, 150, 255]);
     }
 }

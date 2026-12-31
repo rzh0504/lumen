@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, SharedString};
 
+pub const EMPTY_VIEW: &str = "empty-view.svg";
 pub const ICON_GEAR: &str = "icons/gear.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CLOSE: &str = "icons/close.svg";
@@ -74,6 +75,7 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let svg: &'static str = match path {
+            EMPTY_VIEW => include_str!("../assets/empty-view.svg"),
             ICON_GEAR => GEAR,
             ICON_MORE => MORE,
             ICON_CLOSE => CLOSE,

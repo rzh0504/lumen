@@ -511,7 +511,7 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             ),
             row(
                 "自动播放动图",
-                "支持 GIF、WebP、APNG 和 WebM。",
+                "支持 GIF、WebP、APNG、AVIF、HEIC / HEIF 和 WebM。",
                 toggle(
                     "set-autoplay",
                     autoplay,

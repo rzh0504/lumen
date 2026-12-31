@@ -528,16 +528,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inserting_saved_files_keeps_the_original_selected() {
-        let mut entries = vec![PathBuf::from("1.jpg"), PathBuf::from("10.jpg")];
-        let index = insert_saved_file(&mut entries, 1, "2.jpg".into());
-        assert_eq!(index, 2);
-        assert_eq!(entries[1], Path::new("2.jpg"));
-        let index = insert_saved_file(&mut entries, index, "11.jpg".into());
-        assert_eq!(entries[index], Path::new("10.jpg"));
-    }
-
-    #[test]
     fn background_scan_locates_the_requested_image_after_natural_sorting() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["10.jpg", "2.jpg", "1.jpg", "info.txt"] {

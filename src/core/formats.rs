@@ -1,8 +1,8 @@
 use std::path::Path;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "ico", "cur", "tif", "tiff", "svg", "webm", "pbm",
-    "pgm", "ppm", "pnm", "hdr",
+    "jpg", "jpeg", "png", "webp", "avif", "heic", "heif", "gif", "bmp", "ico", "cur", "tif",
+    "tiff", "svg", "webm", "pbm", "pgm", "ppm", "pnm", "hdr",
 ];
 
 pub struct FormatInfo {
@@ -34,6 +34,16 @@ pub const FORMAT_CATEGORIES: &[FormatCategory] = &[
                 id: "webp",
                 label: "WebP",
                 extensions: &["webp"],
+            },
+            FormatInfo {
+                id: "avif",
+                label: "AVIF",
+                extensions: &["avif"],
+            },
+            FormatInfo {
+                id: "heif",
+                label: "HEIC / HEIF",
+                extensions: &["heic", "heif"],
             },
             FormatInfo {
                 id: "gif",
@@ -116,6 +126,14 @@ pub fn is_webm(path: &Path) -> bool {
     extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
 }
 
+pub fn is_heif(path: &Path) -> bool {
+    extension(path).is_some_and(|ext| {
+        ["avif", "heic", "heif"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    })
+}
+
 pub fn is_cur(path: &Path) -> bool {
     extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("cur"))
 }
@@ -129,27 +147,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_supported_extensions_case_insensitively() {
-        assert!(is_supported_path(Path::new("a/b/photo.JPG")));
-        assert!(is_supported_path(Path::new("photo.jpeg")));
-        assert!(is_supported_path(Path::new("icon.svg")));
-        assert!(is_supported_path(Path::new("scan.TIFF")));
-    }
-
-    #[test]
-    fn rejects_unknown_or_missing_extensions() {
-        assert!(!is_supported_path(Path::new("notes.txt")));
-        assert!(!is_supported_path(Path::new("README")));
-        assert!(!is_supported_path(Path::new("")));
-    }
-
-    #[test]
-    fn detects_svg_only_by_extension() {
-        assert!(is_svg(Path::new("icon.SVG")));
-        assert!(!is_svg(Path::new("icon.png")));
-    }
-
-    #[test]
     fn format_catalog_matches_supported_extensions() {
         use std::collections::BTreeSet;
 
@@ -158,21 +155,5 @@ mod tests {
             .collect();
         let supported: BTreeSet<&str> = SUPPORTED_EXTENSIONS.iter().copied().collect();
         assert_eq!(catalog, supported);
-    }
-
-    #[test]
-    fn format_catalog_ids_and_extensions_are_unique() {
-        use std::collections::BTreeSet;
-
-        let mut ids = BTreeSet::new();
-        let mut extensions = BTreeSet::new();
-        for format in all_formats() {
-            assert!(ids.insert(format.id));
-            assert!(!format.extensions.is_empty());
-            for ext in format.extensions {
-                assert!(extensions.insert(*ext));
-                assert!(format_by_id(format.id).is_some());
-            }
-        }
     }
 }

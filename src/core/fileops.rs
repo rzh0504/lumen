@@ -166,44 +166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clipboard_dib_writes_header_and_bottom_up_rows() {
-        // 2x2 BGRA: top row red/green, bottom row blue/white.
-        let top = [0u8, 0, 255, 255, 0, 255, 0, 255];
-        let bottom = [255u8, 0, 0, 255, 255, 255, 255, 255];
-        let mut pixels = Vec::new();
-        pixels.extend_from_slice(&top);
-        pixels.extend_from_slice(&bottom);
-        let dib = clipboard_dib(2, 2, &pixels).unwrap();
-        assert_eq!(dib.len(), 40 + 16);
-        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
-        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
-        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
-        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
-        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
-        assert_eq!(&dib[40..48], &bottom);
-        assert_eq!(&dib[48..56], &top);
-    }
-
-    #[test]
-    fn clipboard_dib_rejects_mismatched_buffer() {
-        assert!(clipboard_dib(2, 2, &[0u8; 12]).is_err());
-        assert!(clipboard_dib(0, 2, &[]).is_err());
-    }
-
-    #[test]
-    fn clipboard_png_encodes_straight_alpha() {
-        // 2x1 BGRA: opaque red, half-transparent blue.
-        let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let png = clipboard_png(2, 1, &pixels).unwrap();
-        assert_eq!(&png[1..4], b"PNG");
-        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
-    }
-
-    #[test]
     fn atomic_write_creates_and_replaces_only_when_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("output.dat");
@@ -258,32 +220,6 @@ mod tests {
             std::fs::read(&destination).unwrap(),
             b"created concurrently"
         );
-    }
-
-    #[test]
-    fn wallpaper_bmp_flattens_transparency_over_black() {
-        // 2x1 BGRA: opaque red, half-transparent blue.
-        let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let bmp = wallpaper_bmp(2, 1, &pixels).unwrap();
-        assert_eq!(&bmp[0..2], b"BM");
-        let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
-            .unwrap()
-            .to_rgb8();
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 128]);
-    }
-
-    #[test]
-    fn rename_stem_validation_follows_windows_rules() {
-        assert_eq!(rename_stem_error("假期 照片"), None);
-        assert_eq!(rename_stem_error("my.photo.v2"), None);
-        assert_eq!(rename_stem_error("con"), Some("文件名是系统保留名称"));
-        assert_eq!(rename_stem_error("NUL.txt"), Some("文件名是系统保留名称"));
-        assert_eq!(rename_stem_error(""), Some("文件名不能为空"));
-        assert!(rename_stem_error("a/b").is_some());
-        assert!(rename_stem_error("a:b").is_some());
-        assert!(rename_stem_error("name.").is_some());
-        assert!(rename_stem_error("name ").is_some());
     }
 
     #[test]

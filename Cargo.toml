@@ -9,6 +9,7 @@ anyhow = "1"
 async-channel = "2"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
+heifer = { version = "1.12.1", default-features = false, features = ["avif", "heic", "image"] }
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "gif",

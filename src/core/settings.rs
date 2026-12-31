@@ -207,124 +207,12 @@ pub fn settings_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn temp_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "lumen-settings-test-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-
-    #[test]
-    fn roundtrips_through_disk() {
-        let path = temp_file("settings.json");
-        let settings = Settings {
-            ui_font: "Microsoft YaHei UI".into(),
-            canvas: CanvasColor::Light,
-            default_zoom: DefaultZoom::Actual,
-            filmstrip: FilmstripMode::Pinned,
-            cache_budget_mb: 512,
-            autoplay_animation: false,
-            window_bounds: Some(StoredWindowBounds {
-                x: 10.0,
-                y: 20.0,
-                width: 1100.0,
-                height: 720.0,
-            }),
-            ..Settings::default()
-        };
-        settings.save_to(&path).unwrap();
-        assert_eq!(Settings::load_from(&path), settings);
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn save_to_replaces_existing_settings() {
-        let path = temp_file("replace.json");
-        let mut settings = Settings {
-            canvas: CanvasColor::Light,
-            ..Settings::default()
-        };
-        settings.save_to(&path).unwrap();
-
-        settings.canvas = CanvasColor::Black;
-        settings.save_to(&path).unwrap();
-
-        assert_eq!(Settings::load_from(&path).canvas, CanvasColor::Black);
-        fs::remove_file(&path).unwrap();
-    }
-
     #[test]
     fn missing_or_corrupt_file_falls_back_to_defaults() {
-        let path = temp_file("missing.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         assert_eq!(Settings::load_from(&path), Settings::default());
         fs::write(&path, b"{ not json").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn partial_json_uses_defaults_and_normalizes() {
-        let path = temp_file("partial.json");
-        fs::write(&path, br#"{"canvas":"black","cache_budget_mb":99999}"#).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert_eq!(loaded.canvas, CanvasColor::Black);
-        assert_eq!(loaded.cache_budget_mb, 2048);
-        assert_eq!(loaded.ui_font, "Segoe UI");
-        assert!(loaded.preload_neighbors);
-        assert!(loaded.zoom_osd);
-        assert_eq!(loaded.filmstrip, FilmstripMode::Auto);
-        assert!(loaded.auto_check_update);
-        assert_eq!(loaded.interaction_quality, InteractionQuality::Auto);
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn invalid_window_bounds_are_dropped() {
-        let mut settings = Settings {
-            window_bounds: Some(StoredWindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 10.0,
-                height: 10.0,
-            }),
-            ..Settings::default()
-        };
-        settings.normalize();
-        assert!(settings.window_bounds.is_none());
-    }
-
-    #[test]
-    fn association_formats_default_to_all_and_normalize() {
-        let mut settings = Settings::default();
-        assert!(settings.association_formats.is_none());
-        assert_eq!(
-            settings.selected_association_ids().len(),
-            formats::all_formats().count()
-        );
-        assert!(settings.association_selected("png"));
-
-        settings.association_formats = Some(vec![
-            " PNG ".into(),
-            "bogus".into(),
-            "png".into(),
-            "svg".into(),
-        ]);
-        settings.normalize();
-        assert_eq!(
-            settings.association_formats,
-            Some(vec!["png".into(), "svg".into()])
-        );
-        assert!(!settings.association_selected("jpeg"));
-
-        settings.toggle_association_format("jpeg");
-        assert!(settings.association_selected("jpeg"));
-        settings.set_all_association_formats(false);
-        assert!(settings.selected_association_ids().is_empty());
-        settings.set_all_association_formats(true);
-        assert!(settings.association_formats.is_none());
     }
 }

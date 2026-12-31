@@ -526,11 +526,13 @@ impl LumenApp {
                 .child(canvas_element)
                 .into_any_element()
         } else {
-            self.render_empty_view(total.width, cx).into_any_element()
+            self.render_empty_view(total, cx).into_any_element()
         }
     }
 
-    fn render_empty_view(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    fn render_empty_view(&self, size: SizeF, cx: &mut Context<Self>) -> Div {
+        let width = size.width;
+        let art_width = 156_f32.min(width * 0.6).min(size.height * 0.45);
         let light = self.settings.canvas == lumen::core::settings::CanvasColor::Light;
         let text = if light {
             palette().surface
@@ -550,10 +552,9 @@ impl LumenApp {
             .justify_center()
             .gap(px(14.))
             .child(
-                svg()
-                    .path(ICON_IMAGE)
-                    .size(px(44.))
-                    .text_color(rgb(text).opacity(0.6)),
+                gpui::img(EMPTY_VIEW)
+                    .w(px(art_width))
+                    .h(px(art_width * 2. / 3.)),
             )
             .child(
                 div()

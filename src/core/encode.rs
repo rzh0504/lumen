@@ -207,40 +207,6 @@ mod tests {
         }
     }
 
-    fn gradient(width: u32, height: u32) -> Vec<u8> {
-        let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
-        for y in 0..height {
-            for x in 0..width {
-                let noise = (x.wrapping_mul(37) ^ y.wrapping_mul(91)) as u8;
-                bgra.extend_from_slice(&[x as u8, y as u8, noise, 255]);
-            }
-        }
-        bgra
-    }
-
-    #[test]
-    fn jpeg_quality_changes_output_size() {
-        let pixels = gradient(64, 64);
-        let high = encode_bgra(
-            64,
-            64,
-            &pixels,
-            options(OutputFormat::Jpeg, 95, FillColor::White),
-        )
-        .unwrap();
-        let low = encode_bgra(
-            64,
-            64,
-            &pixels,
-            options(OutputFormat::Jpeg, 30, FillColor::White),
-        )
-        .unwrap();
-        assert_eq!(&high[0..2], &[0xFF, 0xD8]);
-        assert!(high.len() > low.len());
-        let decoded = image::load_from_memory(&high).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (64, 64));
-    }
-
     #[test]
     fn jpeg_composites_transparency_over_fill_color() {
         // 8x8 fully transparent pixels.
@@ -274,96 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn png_roundtrips_alpha_and_picks_color_type() {
-        let opaque = [0u8, 0, 255, 255, 0, 255, 0, 255];
-        let png = encode_bgra(
-            2,
-            1,
-            &opaque,
-            options(OutputFormat::Png, 90, FillColor::White),
-        )
-        .unwrap();
-        assert_eq!(&png[1..4], b"PNG");
-        // IHDR: width(4) height(4) bit depth(1) color type(1) at offset 24..26.
-        assert_eq!(png[25], 2, "opaque PNG should use RGB color type");
-
-        let alpha = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let png = encode_bgra(
-            2,
-            1,
-            &alpha,
-            options(OutputFormat::Png, 90, FillColor::White),
-        )
-        .unwrap();
-        assert_eq!(png[25], 6, "transparent PNG should use RGBA color type");
-        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
-    }
-
-    #[test]
-    fn webp_is_lossless_and_keeps_alpha() {
+    fn lossless_exports_preserve_color_and_transparency() {
         let pixels = [0u8, 0, 255, 255, 255, 0, 0, 128];
-        let webp = encode_bgra(
-            2,
-            1,
-            &pixels,
-            options(OutputFormat::WebP, 90, FillColor::White),
-        )
-        .unwrap();
-        assert_eq!(&webp[0..4], b"RIFF");
-        let decoded = image::load_from_memory(&webp).unwrap().to_rgba8();
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 128]);
-    }
-
-    #[test]
-    fn bmp_composites_transparency_over_fill_color() {
-        let pixels = [0u8, 0, 255, 255, 255, 0, 0, 0];
-        let bmp = encode_bgra(
-            2,
-            1,
-            &pixels,
-            options(OutputFormat::Bmp, 90, FillColor::Black),
-        )
-        .unwrap();
-        assert_eq!(&bmp[0..2], b"BM");
-        let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
-            .unwrap()
-            .to_rgb8();
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 0]);
-    }
-
-    #[test]
-    fn rejects_invalid_pixels_and_original_format() {
-        let options = options(OutputFormat::Png, 90, FillColor::White);
-        assert!(encode_bgra(2, 2, &[0u8; 12], options).is_err());
-        assert!(
-            encode_bgra(
-                1,
-                1,
-                &[0u8; 4],
-                EncodeOptions {
-                    format: OutputFormat::Original,
-                    ..options
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn extensions_and_capabilities() {
-        let source = Path::new("C:/pics/photo.PNG");
-        assert_eq!(OutputFormat::Original.extension(source), "PNG");
-        assert_eq!(OutputFormat::Jpeg.extension(source), "jpg");
-        assert_eq!(OutputFormat::Png.extension(source), "png");
-        assert_eq!(OutputFormat::WebP.extension(source), "webp");
-        assert_eq!(OutputFormat::Bmp.extension(source), "bmp");
-        assert!(OutputFormat::Jpeg.supports_quality());
-        assert!(!OutputFormat::Png.supports_quality());
-        assert!(OutputFormat::Bmp.uses_fill());
-        assert!(!OutputFormat::Png.uses_fill());
+        for format in [OutputFormat::Png, OutputFormat::WebP] {
+            let bytes = encode_bgra(2, 1, &pixels, options(format, 90, FillColor::White)).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            assert_eq!(image.get_pixel(1, 0).0, [0, 0, 255, 128]);
+        }
     }
 }

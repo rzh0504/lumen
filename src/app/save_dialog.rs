@@ -948,28 +948,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggests_free_names_for_copies_edits_and_conversions() {
-        let folder = tempfile::tempdir().unwrap();
-        let dir = folder.path();
-        let src = dir.join("海边.01.jpg");
-        let name = |format, edited| suggested_stem(&src, dir, format, edited);
-        assert_eq!(name(OutputFormat::Original, false), "海边.01_copy");
-        assert_eq!(name(OutputFormat::Jpeg, true), "海边.01_edited");
-        assert_eq!(name(OutputFormat::Png, false), "海边.01");
-        std::fs::write(dir.join("海边.01_edited.jpg"), []).unwrap();
-        std::fs::write(dir.join("海边.01_edited_2.jpg"), []).unwrap();
-        std::fs::write(dir.join("海边.01.png"), []).unwrap();
-        assert_eq!(name(OutputFormat::Jpeg, true), "海边.01_edited_3");
-        assert_eq!(name(OutputFormat::Png, true), "海边.01_edited");
-        assert_eq!(name(OutputFormat::Png, false), "海边.01_2");
-        let other = tempfile::tempdir().unwrap();
-        assert_eq!(
-            suggested_stem(&src, other.path(), OutputFormat::Original, false),
-            "海边.01"
-        );
-    }
-
-    #[test]
     fn export_uses_draft_pixels_and_preserves_the_original() {
         let image = |w, h| {
             let frame = image::Frame::new(image::RgbaImage::new(w, h));

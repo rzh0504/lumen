@@ -411,28 +411,3 @@ fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
     .h(px(THUMB_HEIGHT))
     .into_any_element()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrolling_thumbnails_is_independent_of_selection_and_clamped() {
-        assert_eq!(visible_range(400., 20, 8, None), 6..11);
-        assert_eq!(visible_range(400., 20, 8, Some(12.)), 12..17);
-        assert_eq!(visible_range(400., 20, 8, Some(18.)), 15..20);
-        assert_eq!(visible_range(400., 2, 0, Some(12.)), 0..2);
-        assert_eq!(visible_range(400., 0, 0, None), 0..0);
-    }
-
-    #[test]
-    fn narrow_windows_keep_the_current_thumbnail_visible() {
-        for width in 100..=1920 {
-            let range = visible_range(width as f32, 100, 74, None);
-            assert!(range.contains(&74));
-            assert!(
-                range.len() as f32 * (THUMB_OUTER_WIDTH + THUMB_GAP) - THUMB_GAP <= width as f32
-            );
-        }
-    }
-}

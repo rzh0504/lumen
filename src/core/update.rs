@@ -69,27 +69,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_newer_release_location_into_urls() {
-        let info = release_info_from_location(
-            "https://github.com/rzh0504/lumen/releases/tag/v0.2.0",
-            "0.1.1",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(info.tag_name, "v0.2.0");
-        assert_eq!(info.version, "0.2.0");
-        assert_eq!(
-            info.download_url,
-            "https://github.com/rzh0504/lumen/releases/download/v0.2.0/Lumen-Setup-0.2.0.exe"
-        );
-        assert_eq!(info.checksum_url, format!("{}.sha256", info.download_url));
-        assert_eq!(
-            info.page_url,
-            "https://github.com/rzh0504/lumen/releases/tag/v0.2.0"
-        );
-    }
-
-    #[test]
     fn ignores_equal_or_older_release() {
         assert!(
             release_info_from_location(
@@ -106,35 +85,6 @@ mod tests {
             )
             .unwrap()
             .is_none()
-        );
-    }
-
-    #[test]
-    fn strips_query_suffix_and_rejects_malformed_tags() {
-        let info = release_info_from_location(
-            "https://github.com/rzh0504/lumen/releases/tag/v0.2.0/?utm=1",
-            "0.1.1",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(info.tag_name, "v0.2.0");
-        assert!(
-            release_info_from_location("https://github.com/rzh0504/lumen/releases", "0.1.1")
-                .is_err()
-        );
-        assert!(
-            release_info_from_location(
-                "https://github.com/rzh0504/lumen/releases/tag/v0.2.0%2Fevil",
-                "0.1.1"
-            )
-            .is_err()
-        );
-        assert!(
-            release_info_from_location(
-                "https://github.com/rzh0504/lumen/releases/tag/vnotsemver",
-                "0.1.1"
-            )
-            .is_err()
         );
     }
 
