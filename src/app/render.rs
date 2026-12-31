@@ -901,7 +901,7 @@ impl Render for LumenApp {
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(settings_page::render(self, cx)),
+                    .child(settings_page::render(self, viewport_size(window).width, cx)),
             );
         } else {
             let viewer = self.render_viewer(window, cx);
