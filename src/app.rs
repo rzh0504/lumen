@@ -14,6 +14,7 @@ mod text_input;
 mod thumbnails;
 mod update;
 mod util;
+mod viewer_bar;
 mod viewport;
 mod widgets;
 
@@ -93,7 +94,7 @@ actions!(
 );
 
 pub(super) const TITLEBAR_HEIGHT: f32 = 40.0;
-pub(super) const BOTTOM_BAR_HEIGHT: f32 = 52.0;
+pub(super) const BOTTOM_BAR_HEIGHT: f32 = 40.0;
 pub(super) const FILMSTRIP_HEIGHT: f32 = 60.0;
 const ZOOM_KEY_FACTOR: f32 = 1.25;
 const THUMB_WORKERS: usize = 2;
@@ -123,7 +124,6 @@ const SLIDER_WIDTH: f32 = 120.0;
 const SLIDER_HEIGHT: f32 = 24.0;
 const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
-const ZOOM_MENU_RIGHT: f32 = 204.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
 const CONTEXT_MENU_HEIGHT: f32 = 296.0;
 

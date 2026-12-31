@@ -217,9 +217,6 @@ impl LumenApp {
         if self.drag_editor(event, window, cx) {
             return;
         }
-        if self.editor.is_some() {
-            return;
-        }
         if self.slider_drag {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.slider_drag = false;
@@ -228,7 +225,7 @@ impl LumenApp {
                 return;
             }
         }
-        if self.settings_open || self.displayed.is_none() {
+        if self.editor.is_some() || self.settings_open || self.displayed.is_none() {
             return;
         }
         if self.borderless {

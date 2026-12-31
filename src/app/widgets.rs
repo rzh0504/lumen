@@ -141,6 +141,8 @@ pub(super) fn hint(
     move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
 }
 
+pub(super) const BAR_ICON_SIZE: f32 = 30.;
+
 pub(super) fn icon_button(
     id: &'static str,
     icon: &'static str,
@@ -148,7 +150,7 @@ pub(super) fn icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(30.))
+        .size(px(BAR_ICON_SIZE))
         .flex_none()
         .rounded(px(5.))
         .flex()
