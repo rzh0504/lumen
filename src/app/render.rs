@@ -102,15 +102,22 @@ impl LumenApp {
                     .child(
                         icon_button(
                             "title-sticker",
-                            ICON_PIN,
+                            ICON_STICKER,
                             cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if ready {
                                     this.toggle_borderless(window, cx);
                                 }
                             }),
                         )
+                        .when(width >= 600., |el| {
+                            el.w(px(62.)).gap(px(5.)).text_size(px(12.5)).child("贴图")
+                        })
                         .when(!ready, |el| el.opacity(0.45).cursor_default())
-                        .tooltip(hint("无边框贴图  F10")),
+                        .tooltip(hint(if ready {
+                            "无边框贴图  F10"
+                        } else {
+                            "图片加载中"
+                        })),
                     );
             }
         }
@@ -167,7 +174,7 @@ impl LumenApp {
             .child(left)
             .when(width >= 340., |bar| {
                 // Reserve matching gutters for the actions and native caption controls.
-                let gutter = if width >= 600. { 190. } else { 158. };
+                let gutter = if width >= 600. { 220. } else { 158. };
                 bar.child(
                     div()
                         .absolute()
@@ -826,8 +833,8 @@ impl LumenApp {
             .child(
                 menu_item(
                     "ctx-borderless",
-                    ICON_MAXIMIZE,
-                    "无边框模式",
+                    ICON_STICKER,
+                    "无边框贴图",
                     "F10",
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_context_menu(cx);
@@ -1066,6 +1073,11 @@ impl Render for LumenApp {
                             .child(
                                 div()
                                     .id("borderless-pin")
+                                    .tooltip(hint(if self.borderless_pinned {
+                                        "取消置顶"
+                                    } else {
+                                        "置顶窗口"
+                                    }))
                                     .size(px(30.))
                                     .rounded(px(4.))
                                     .bg(control_bg)

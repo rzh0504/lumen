@@ -30,6 +30,7 @@ pub const ICON_ALERT: &str = "icons/alert.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 pub const ICON_PALETTE: &str = "icons/palette.svg";
 pub const ICON_PIN: &str = "icons/pin.svg";
+pub const ICON_STICKER: &str = "icons/sticker.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 pub const ICON_PENCIL: &str = "icons/pencil.svg";
 pub const ICON_CROP: &str = "icons/crop.svg";
@@ -66,6 +67,8 @@ const COPY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 2
 const PENCIL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>"##;
 const CROP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>"##;
 
+const STICKER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round"><path d="M7 18H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v2"/><rect x="10" y="11" width="12" height="9" rx="1.6" stroke="none" fill="#000000"/></svg>"##;
+
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -99,6 +102,7 @@ impl AssetSource for Assets {
             ICON_CHECK => CHECK,
             ICON_PALETTE => PALETTE,
             ICON_PIN => PIN,
+            ICON_STICKER => STICKER,
             ICON_COPY => COPY,
             ICON_PENCIL => PENCIL,
             ICON_CROP => CROP,
