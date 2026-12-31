@@ -517,37 +517,68 @@ impl LumenApp {
                 .child(canvas_element)
                 .into_any_element()
         } else {
-            let content: AnyElement = if let Some(notice) = &self.notice {
-                empty_state(
-                    notice.message.clone(),
-                    Some("把图片或 SVG 拖到这里 · 或按 Ctrl+O 打开文件"),
-                    None,
-                    if notice.error {
-                        palette().danger
-                    } else {
-                        palette().text
-                    },
-                )
-                .into_any_element()
-            } else if let Some(target) = &self.target {
-                empty_state(
-                    format!("正在打开 {}", display_name(target)),
-                    None,
-                    None,
-                    palette().text,
-                )
-                .into_any_element()
-            } else {
-                empty_state(
-                    "拖入图片或文件夹".into(),
-                    Some("或按 Ctrl+O 打开文件、Ctrl+Shift+O 打开文件夹"),
-                    None,
-                    palette().text,
-                )
-                .into_any_element()
-            };
-            div().size_full().child(content).into_any_element()
+            self.render_empty_view(total.width, cx).into_any_element()
         }
+    }
+
+    fn render_empty_view(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let light = self.settings.canvas == lumen::core::settings::CanvasColor::Light;
+        let text = if light { palette().surface } else { palette().text };
+        let message = if let Some(path) = &self.target {
+            format!("正在打开 {}", display_name(path))
+        } else {
+            "拖入图片或文件夹".to_owned()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .child(
+                svg()
+                    .path(ICON_IMAGE)
+                    .size(px(44.))
+                    .text_color(rgb(text).opacity(0.6)),
+            )
+            .child(
+                div()
+                    .max_w(px((width - 48.).max(80.)))
+                    .truncate()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(text))
+                    .child(message),
+            )
+            .when(self.target.is_none() && !self.borderless, |empty| {
+                empty.child(
+                    div()
+                        .pt(px(6.))
+                        .flex()
+                        .when(width < 280., |buttons| buttons.flex_col())
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            dialogs::dialog_button(
+                                "empty-file",
+                                "打开图片",
+                                true,
+                                cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_file(cx)),
+                            )
+                            .tooltip(hint("打开图片  Ctrl+O")),
+                        )
+                        .child(
+                            dialogs::dialog_button(
+                                "empty-folder",
+                                "打开文件夹",
+                                false,
+                                cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_folder(cx)),
+                            )
+                            .tooltip(hint("打开文件夹  Ctrl+Shift+O")),
+                        ),
+                )
+            })
     }
 
     fn render_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1133,8 +1164,9 @@ impl Render for LumenApp {
                     }
                 }
             } else {
-                let bottom_bar = self.render_bottom_bar(window, cx);
-                root = root.child(bottom_bar);
+                if self.displayed.is_some() || self.entries.len() > 1 {
+                    root = root.child(self.render_bottom_bar(window, cx));
+                }
                 if self.is_menu_open() && self.editor.is_none() {
                     root = root.child(self.render_menu(cx));
                 }
@@ -1171,7 +1203,7 @@ impl Render for LumenApp {
         }
 
         if let Some(notice) = &self.notice {
-            let bottom = if self.settings_open || self.borderless {
+            let bottom = if self.settings_open || self.borderless || self.displayed.is_none() {
                 24.0
             } else {
                 BOTTOM_BAR_HEIGHT

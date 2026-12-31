@@ -89,52 +89,6 @@ pub(super) fn viewport_size(window: &Window) -> SizeF {
     }
 }
 
-pub(super) fn empty_state(
-    title: String,
-    hint: Option<&str>,
-    extra: Option<&str>,
-    title_color: u32,
-) -> Div {
-    let mut element = div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .child(
-            svg()
-                .path(ICON_IMAGE)
-                .size(px(30.))
-                .text_color(rgb(palette().text_muted)),
-        )
-        .child(
-            div()
-                .pt(px(6.))
-                .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(title_color))
-                .child(title),
-        );
-    if let Some(hint) = hint {
-        element = element.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(rgb(palette().text_secondary))
-                .child(hint.to_owned()),
-        );
-    }
-    if let Some(extra) = extra {
-        element = element.child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette().text_muted))
-                .child(extra.to_owned()),
-        );
-    }
-    element
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
