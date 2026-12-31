@@ -95,7 +95,6 @@ fn atomic_write_with(
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("创建临时文件失败：{}", parent.display()))?;
     write(temp.as_file_mut())
-        .and_then(|_| temp.as_file().sync_all())
         .with_context(|| format!("写入临时文件失败：{}", temp.path().display()))?;
     persist_temp(temp, path, replace)
 }
@@ -122,6 +121,7 @@ fn persist_temp(temp: tempfile::NamedTempFile, destination: &Path, replace: bool
     }
 }
 
+/// Case-insensitive path comparison used for Windows path identity checks.
 pub fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
     let normalize = |path: &Path| {
         let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
