@@ -18,6 +18,15 @@ pub enum CanvasColor {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FilmstripMode {
+    #[default]
+    Auto,
+    Pinned,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DefaultZoom {
     #[default]
     Fit,
@@ -48,6 +57,7 @@ pub struct Settings {
     pub canvas: CanvasColor,
     pub remember_window: bool,
     pub default_zoom: DefaultZoom,
+    pub filmstrip: FilmstripMode,
     pub fit_allow_upscale: bool,
     pub zoom_osd: bool,
     pub interaction_quality: InteractionQuality,
@@ -67,6 +77,7 @@ impl Default for Settings {
             canvas: CanvasColor::Dark,
             remember_window: true,
             default_zoom: DefaultZoom::Fit,
+            filmstrip: FilmstripMode::Auto,
             fit_allow_upscale: false,
             zoom_osd: true,
             interaction_quality: InteractionQuality::Auto,
@@ -214,6 +225,7 @@ mod tests {
             ui_font: "Microsoft YaHei UI".into(),
             canvas: CanvasColor::Light,
             default_zoom: DefaultZoom::Actual,
+            filmstrip: FilmstripMode::Pinned,
             cache_budget_mb: 512,
             autoplay_animation: false,
             window_bounds: Some(StoredWindowBounds {
@@ -264,6 +276,7 @@ mod tests {
         assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.preload_neighbors);
         assert!(loaded.zoom_osd);
+        assert_eq!(loaded.filmstrip, FilmstripMode::Auto);
         assert!(loaded.auto_check_update);
         assert_eq!(loaded.interaction_quality, InteractionQuality::Auto);
         fs::remove_file(&path).unwrap();

@@ -340,7 +340,7 @@ impl LumenApp {
         ];
         let bottom = BOTTOM_BAR_HEIGHT
             + 6.0
-            + if self.filmstrip_visible && self.entries.len() > 1 {
+            + if self.filmstrip_visible() {
                 FILMSTRIP_HEIGHT
             } else {
                 0.0

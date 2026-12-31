@@ -42,7 +42,7 @@ impl LumenApp {
         let chrome = if self.borderless {
             0.0
         } else {
-            TITLEBAR_HEIGHT + BOTTOM_BAR_HEIGHT
+            TITLEBAR_HEIGHT + BOTTOM_BAR_HEIGHT + self.filmstrip_inset()
         };
         SizeF {
             width: total.width,

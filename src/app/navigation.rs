@@ -130,7 +130,7 @@ impl LumenApp {
         self.font_list_open = false;
         self.drag = None;
         self.slider_drag = false;
-        self.filmstrip_visible = false;
+        self.filmstrip_hovered = false;
         self.refresh_thumb_cache_stats(cx);
         self.sync_animation(cx);
         cx.notify();

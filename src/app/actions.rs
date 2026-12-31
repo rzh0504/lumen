@@ -202,7 +202,8 @@ impl LumenApp {
         }
         let viewport = viewport_size(window);
         let y = f32::from(event.position.y);
-        let in_viewer = y >= TITLEBAR_HEIGHT && y <= viewport.height - BOTTOM_BAR_HEIGHT;
+        let in_viewer = y >= TITLEBAR_HEIGHT
+            && y <= viewport.height - BOTTOM_BAR_HEIGHT - self.filmstrip_inset();
         if in_viewer {
             self.popover = Some(Popover::Context {
                 position: event.position,
@@ -433,7 +434,7 @@ impl LumenApp {
             self.clear_preview(cx);
             self.dir = None;
             self.index = 0;
-            self.filmstrip_visible = false;
+            self.filmstrip_hovered = false;
             self.drag = None;
             self.sticker_drag = None;
             self.clear_tile_cache(cx);

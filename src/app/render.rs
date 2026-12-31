@@ -43,6 +43,30 @@ impl LumenApp {
             if width >= 400.
                 && let Some(image) = &self.displayed
             {
+                if self.entries.len() > 1 {
+                    let pinned = self.filmstrip_pinned();
+                    left = left.child(
+                        icon_button(
+                            "title-filmstrip",
+                            ICON_FILMSTRIP,
+                            cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.mutate_settings(cx, |s| {
+                                    s.filmstrip = if s.filmstrip == FilmstripMode::Pinned {
+                                        FilmstripMode::Auto
+                                    } else {
+                                        FilmstripMode::Pinned
+                                    };
+                                });
+                            }),
+                        )
+                        .when(pinned, |el| el.bg(rgb(palette().surface_active)))
+                        .tooltip(hint(if pinned {
+                            "改为自动显示缩略图"
+                        } else {
+                            "固定缩略图栏"
+                        })),
+                    );
+                }
                 let ready = self.target.as_ref() == Some(&image.path);
                 let editable = image.image.frame_count() == 1;
                 left = left
@@ -143,7 +167,7 @@ impl LumenApp {
             .child(left)
             .when(width >= 340., |bar| {
                 // Reserve matching gutters for the actions and native caption controls.
-                let gutter = if width >= 600. { 180. } else { 146. };
+                let gutter = if width >= 600. { 190. } else { 158. };
                 bar.child(
                     div()
                         .absolute()
@@ -887,11 +911,7 @@ impl Render for LumenApp {
         } else {
             let viewer = self.render_viewer(window, cx);
             let mut viewer_area = div().flex_1().min_h(px(0.)).relative().child(viewer);
-            if !self.borderless
-                && self.editor.is_none()
-                && self.entries.len() > 1
-                && self.filmstrip_visible
-            {
+            if self.filmstrip_visible() && !self.filmstrip_pinned() {
                 viewer_area = viewer_area.child(self.render_filmstrip(cx));
             }
             if !self.borderless
@@ -926,6 +946,9 @@ impl Render for LumenApp {
                 }
             }
             root = root.child(viewer_area);
+            if self.filmstrip_pinned() {
+                root = root.child(self.render_filmstrip(cx));
+            }
             if self.editor.is_some() {
                 root = root.child(editor::render_toolbar(self, cx));
                 root = root.child(editor::render_text_overlay(self, cx));
@@ -1122,7 +1145,7 @@ impl Render for LumenApp {
                 if let Some(text) = &self.zoom_osd {
                     let bottom = BOTTOM_BAR_HEIGHT
                         + 14.0
-                        + if self.filmstrip_visible && self.entries.len() > 1 {
+                        + if self.filmstrip_visible() {
                             FILMSTRIP_HEIGHT
                         } else {
                             0.0
@@ -1151,7 +1174,7 @@ impl Render for LumenApp {
             } else {
                 BOTTOM_BAR_HEIGHT
                     + 16.0
-                    + if self.filmstrip_visible && self.entries.len() > 1 {
+                    + if self.filmstrip_visible() {
                         FILMSTRIP_HEIGHT
                     } else {
                         0.0

@@ -385,7 +385,7 @@ impl LumenApp {
         self.close_all_popovers(cx);
         self.cancel_zoom_animation();
         self.zoom_osd = None;
-        self.filmstrip_visible = false;
+        self.filmstrip_hovered = false;
         self.drag = None;
         self.slider_drag = false;
         self.editor = Some(Editor {

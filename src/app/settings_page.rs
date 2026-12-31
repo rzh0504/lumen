@@ -2,7 +2,7 @@ use gpui::{
     ClickEvent, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb, svg,
 };
 use lumen::core::formats;
-use lumen::core::settings::{CanvasColor, DefaultZoom, InteractionQuality};
+use lumen::core::settings::{CanvasColor, DefaultZoom, FilmstripMode, InteractionQuality};
 
 use super::{ClickHandler, LumenApp, SettingsSection, format_bytes};
 use crate::assets::*;
@@ -323,6 +323,22 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
             settings.autoplay_animation,
         )
     };
+    let filmstrip_options = [
+        ("自动", FilmstripMode::Auto),
+        ("固定", FilmstripMode::Pinned),
+        ("关闭", FilmstripMode::Hidden),
+    ]
+    .into_iter()
+    .map(|(label, mode)| {
+        (
+            label,
+            app.settings.filmstrip == mode,
+            click(cx, move |this, cx| {
+                this.mutate_settings(cx, |s| s.filmstrip = mode);
+            }),
+        )
+    })
+    .collect();
     let quality_options = vec![
         (
             "自动",
@@ -367,17 +383,24 @@ fn browsing_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .flex_col()
         .child(page_header("浏览", "缩放、无边框模式与加载"))
         .child(section_label("模式"))
-        .child(group(vec![row(
-            "无边框贴图模式",
-            "打开图片时直接显示为无边框透明贴图窗口；可按 F10 或 Esc 临时切回普通窗口",
-            toggle(
-                "set-borderless-mode",
-                borderless_mode,
-                click(cx, |this, cx| {
-                    this.mutate_settings(cx, |s| s.borderless_mode = !s.borderless_mode);
-                }),
+        .child(group(vec![
+            row(
+                "缩略图栏",
+                "自动模式下，鼠标靠近图片底部时显示。固定模式会为缩略图留出空间。",
+                super::segmented("set-filmstrip", 26.0, filmstrip_options),
             ),
-        )]))
+            row(
+                "无边框贴图模式",
+                "打开图片时直接显示为无边框透明贴图窗口；可按 F10 或 Esc 临时切回普通窗口",
+                toggle(
+                    "set-borderless-mode",
+                    borderless_mode,
+                    click(cx, |this, cx| {
+                        this.mutate_settings(cx, |s| s.borderless_mode = !s.borderless_mode);
+                    }),
+                ),
+            ),
+        ]))
         .child(section_label("缩放"))
         .child(group(vec![
             row(

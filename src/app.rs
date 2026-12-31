@@ -35,7 +35,9 @@ use gpui::{
     quad, rgb, size, svg, transparent_black,
 };
 use lumen::core::decode;
-use lumen::core::settings::{DefaultZoom, InteractionQuality, Settings, StoredWindowBounds};
+use lumen::core::settings::{
+    DefaultZoom, FilmstripMode, InteractionQuality, Settings, StoredWindowBounds,
+};
 use lumen::core::thumbs;
 use lumen::core::view::{self, PointF, SizeF, ViewState, ZoomMode};
 use lumen::core::{fileops, formats, scan};
@@ -109,7 +111,7 @@ const THUMB_WIDTH: f32 = 60.0;
 const THUMB_HEIGHT: f32 = 40.0;
 const THUMB_OUTER_WIDTH: f32 = THUMB_WIDTH + 6.0;
 const THUMB_GAP: f32 = 6.0;
-const FILMSTRIP_HOT_ZONE: f32 = 120.0;
+const FILMSTRIP_HOT_ZONE: f32 = FILMSTRIP_HEIGHT + 8.;
 const BORDERLESS_MIN_WIDTH: f32 = 160.0;
 const BORDERLESS_MIN_HEIGHT: f32 = 120.0;
 const BORDERLESS_MIN_WINDOW_SIDE: f32 = 80.0;
@@ -213,7 +215,7 @@ pub struct LumenApp {
     last_viewport_width: f32,
     slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     slider_drag: bool,
-    filmstrip_visible: bool,
+    filmstrip_hovered: bool,
     borderless: bool,
     zoom_osd: Option<String>,
     zoom_osd_generation: u64,
@@ -313,7 +315,7 @@ impl LumenApp {
             last_viewport_width: 1120.0,
             slider_bounds: Rc::new(RefCell::new(None)),
             slider_drag: false,
-            filmstrip_visible: false,
+            filmstrip_hovered: false,
             borderless: false,
             zoom_osd: None,
             zoom_osd_generation: 0,

@@ -229,9 +229,6 @@ impl LumenApp {
             return;
         }
         if self.borderless {
-            if self.filmstrip_visible {
-                self.filmstrip_visible = false;
-            }
             let viewport = window.viewport_size();
             let width = f32::from(viewport.width);
             let height = f32::from(viewport.height);
@@ -274,11 +271,13 @@ impl LumenApp {
             self.borderless_hover_side = side;
             changed = true;
         }
-        let show = self.entries.len() > 1
+        let show = self.settings.filmstrip == FilmstripMode::Auto
+            && self.entries.len() > 1
+            && self.drag.is_none()
             && in_viewer
             && y >= origin.y + viewer.height - FILMSTRIP_HOT_ZONE;
-        if show != self.filmstrip_visible {
-            self.filmstrip_visible = show;
+        if show != self.filmstrip_hovered {
+            self.filmstrip_hovered = show;
             changed = true;
         }
         if changed {

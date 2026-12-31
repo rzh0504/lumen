@@ -14,7 +14,7 @@ impl LumenApp {
         self.close_all_popovers(cx);
         self.zoom_osd = None;
         self.cancel_zoom_animation();
-        self.filmstrip_visible = false;
+        self.filmstrip_hovered = false;
         self.drag = None;
         self.sticker_drag = None;
         self.slider_drag = false;
@@ -30,14 +30,7 @@ impl LumenApp {
                 WindowBounds::Windowed(bounds) => (bounds, false),
                 WindowBounds::Fullscreen(bounds) => (bounds, false),
             };
-            let normal_bounds = window.bounds();
-            let normal_viewer = SizeF {
-                width: f32::from(normal_bounds.size.width).max(1.0),
-                height: (f32::from(normal_bounds.size.height)
-                    - TITLEBAR_HEIGHT
-                    - BOTTOM_BAR_HEIGHT)
-                    .max(1.0),
-            };
+            let normal_viewer = self.viewer_size(window);
             let keep_fixed_scale = if matches!(self.zoom, ZoomMode::Fixed(_)) {
                 self.displayed.as_ref().map(|displayed| {
                     view::effective_scale(

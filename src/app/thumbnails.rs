@@ -8,6 +8,7 @@ use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, Priority, RenderImage, Stateful, canvas, div,
     point, prelude::*, px, rgb, size,
 };
+use lumen::core::settings::FilmstripMode;
 use lumen::core::thumbs;
 
 use super::loader::load_thumbnail;
@@ -83,6 +84,29 @@ impl LumenApp {
         self.thumb_failed.clear();
         self.thumb_queue.clear();
         self.preload_skipped.clear();
+    }
+
+    pub(super) fn filmstrip_visible(&self) -> bool {
+        self.entries.len() > 1
+            && self.editor.is_none()
+            && !self.borderless
+            && match self.settings.filmstrip {
+                FilmstripMode::Auto => self.filmstrip_hovered,
+                FilmstripMode::Pinned => true,
+                FilmstripMode::Hidden => false,
+            }
+    }
+
+    pub(super) fn filmstrip_pinned(&self) -> bool {
+        self.settings.filmstrip == FilmstripMode::Pinned && self.filmstrip_visible()
+    }
+
+    pub(super) fn filmstrip_inset(&self) -> f32 {
+        if self.filmstrip_pinned() {
+            FILMSTRIP_HEIGHT
+        } else {
+            0.
+        }
     }
 
     fn thumb_in_range(&self, path: &Path) -> bool {
@@ -229,7 +253,7 @@ impl LumenApp {
                     if is_target {
                         self.set_preview(path, image, cx);
                         cx.notify();
-                    } else if self.filmstrip_visible {
+                    } else if self.filmstrip_visible() {
                         cx.notify();
                     }
                 }
@@ -263,14 +287,15 @@ impl LumenApp {
                     .rounded(px(5.))
                     .border_1()
                     .border_color(if is_current {
-                        rgb(palette().text)
+                        rgb(palette().accent)
                     } else {
                         rgb(0x000000).opacity(0.0)
                     })
                     .cursor_pointer()
                     .when(!is_current, |el| {
-                        el.opacity(0.6).hover(|style| style.opacity(1.0))
+                        el.opacity(0.72).hover(|style| style.opacity(1.0))
                     })
+                    .tooltip(super::hint(super::display_name(path)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.show_index(i, cx);
                     }))
@@ -281,15 +306,20 @@ impl LumenApp {
 
         div()
             .id("lumen-filmstrip")
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
+            .flex_none()
             .h(px(FILMSTRIP_HEIGHT))
             .w_full()
-            .bg(rgb(0x101010).opacity(0.62))
+            .overflow_hidden()
+            .when(self.filmstrip_pinned(), |el| el.bg(rgb(palette().surface)))
+            .when(!self.filmstrip_pinned(), |el| {
+                el.absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .bg(rgb(0x101010).opacity(0.78))
+            })
             .border_t_1()
-            .border_color(rgb(0xFFFFFF).opacity(0.07))
+            .border_color(rgb(palette().border))
             .occlude()
             .flex()
             .items_center()
