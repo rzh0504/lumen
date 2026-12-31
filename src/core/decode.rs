@@ -17,6 +17,7 @@ use super::{formats, resample};
 /// Images above this many pixels are decoded downscaled to keep memory bounded.
 pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
 const NON_JPEG_HARD_LIMIT: u64 = 160 * 1024 * 1024;
+const MAX_STILL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ANIMATION_FRAMES: usize = 4000;
 const MIN_FRAME_DELAY_MS: u32 = 20;
@@ -349,7 +350,7 @@ fn decode_still_with_format_fit(
         return decode_jpeg_bgra(bytes, fit);
     }
     if format == ImageFormat::Hdr {
-        return decode_hdr_bgra(bytes);
+        return decode_hdr_bgra(bytes, fit);
     }
     match format {
         ImageFormat::Gif => {
@@ -394,22 +395,16 @@ fn decode_still_with_format_fit(
         .context("创建解码器失败")?;
     let (width, height) = decoder.dimensions();
     let orientation = decoder.orientation().context("读取方向信息失败")?;
-    let pixels = width as u64 * height as u64;
-    if pixels > NON_JPEG_HARD_LIMIT {
-        bail!("图片尺寸过大（{width}×{height}）");
-    }
+    check_still_decode_budget(width, height, decoder.total_bytes())?;
 
     let mut image = DynamicImage::from_decoder(decoder).context("解码图片失败")?;
     image.apply_orientation(orientation);
-
+    let (oriented_width, oriented_height) = (image.width(), image.height());
+    let (target_width, target_height) = fit_still_target(oriented_width, oriented_height, fit);
     let mut downsampled_from = None;
-    if pixels > MAX_DECODED_PIXELS {
-        let oriented_width = image.width();
-        let oriented_height = image.height();
-        let (target_width, target_height) =
-            fit_pixel_budget(oriented_width, oriented_height, MAX_DECODED_PIXELS);
-        if (target_width, target_height) != (oriented_width, oriented_height) {
-            image = image.resize_exact(target_width, target_height, FilterType::Triangle);
+    if (target_width, target_height) != (oriented_width, oriented_height) {
+        image = image.resize_exact(target_width, target_height, FilterType::Triangle);
+        if fit.is_none() {
             downsampled_from = Some((oriented_width, oriented_height));
         }
     }
@@ -425,16 +420,29 @@ fn decode_still_with_format_fit(
     })
 }
 
+fn check_still_decode_budget(width: u32, height: u32, total_bytes: u64) -> Result<()> {
+    if width as u64 * height as u64 > NON_JPEG_HARD_LIMIT || total_bytes > MAX_STILL_DECODE_BYTES {
+        bail!("图片尺寸过大（{width}×{height}）");
+    }
+    Ok(())
+}
+
+fn fit_still_target(width: u32, height: u32, fit: Option<(u32, u32)>) -> (u32, u32) {
+    match fit {
+        Some((max_width, max_height)) => {
+            resample::fit_dimensions(width, height, max_width, max_height)
+        }
+        None => fit_pixel_budget(width, height, MAX_DECODED_PIXELS),
+    }
+}
+
 /// Decodes Radiance HDR and tone maps linear floats into 8-bit BGRA for display.
-fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
+fn decode_hdr_bgra(bytes: &[u8], fit: Option<(u32, u32)>) -> Result<RasterImage> {
     let decoder = image::ImageReader::with_format(Cursor::new(bytes), ImageFormat::Hdr)
         .into_decoder()
         .context("创建 HDR 解码器失败")?;
     let (source_width, source_height) = decoder.dimensions();
-    let pixels = source_width as u64 * source_height as u64;
-    if pixels > NON_JPEG_HARD_LIMIT {
-        bail!("图片尺寸过大（{source_width}×{source_height}）");
-    }
+    check_still_decode_budget(source_width, source_height, decoder.total_bytes())?;
     let image = DynamicImage::from_decoder(decoder).context("解码 HDR 失败")?;
     let rgb = image.into_rgb32f();
     let (width, height) = rgb.dimensions();
@@ -443,14 +451,15 @@ fn decode_hdr_bgra(bytes: &[u8]) -> Result<RasterImage> {
         let [r, g, b] = pixel.0;
         rgba.extend_from_slice(&[tone_map_hdr(r), tone_map_hdr(g), tone_map_hdr(b), 255]);
     }
+    drop(rgb);
     let mut image = DynamicImage::ImageRgba8(
         RgbaImage::from_raw(width, height, rgba).context("HDR 像素缓冲区尺寸不符")?,
     );
+    let (target_width, target_height) = fit_still_target(width, height, fit);
     let mut downsampled_from = None;
-    if pixels > MAX_DECODED_PIXELS {
-        let (target_width, target_height) = fit_pixel_budget(width, height, MAX_DECODED_PIXELS);
-        if (target_width, target_height) != (width, height) {
-            image = image.resize_exact(target_width, target_height, FilterType::Triangle);
+    if (target_width, target_height) != (width, height) {
+        image = image.resize_exact(target_width, target_height, FilterType::Triangle);
+        if fit.is_none() {
             downsampled_from = Some((width, height));
         }
     }
@@ -825,6 +834,38 @@ mod tests {
         let gray_thumb = decode_still_bytes_fit(&gray, 64, 48).unwrap();
         assert_eq!((gray_thumb.width, gray_thumb.height), (64, 48));
         assert_eq!(gray_thumb.bgra[3], 255);
+    }
+
+    #[test]
+    fn non_jpeg_fit_scales_png_and_hdr_to_target_dimensions() {
+        let image = RgbaImage::from_pixel(256, 128, Rgba([120, 140, 160, 255]));
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let png_thumb = decode_still_bytes_fit(&png, 64, 48).unwrap();
+        assert_eq!((png_thumb.width, png_thumb.height), (64, 32));
+        assert_eq!(png_thumb.bgra.len(), 64 * 32 * 4);
+        assert!(png_thumb.downsampled_from.is_none());
+
+        let rgb = vec![image::Rgb([0.5_f32, 0.25, 0.125]); 64 * 32];
+        let mut hdr = Vec::new();
+        image::codecs::hdr::HdrEncoder::new(&mut hdr)
+            .encode(&rgb, 64, 32)
+            .unwrap();
+        let hdr_thumb = decode_still_bytes_fit(&hdr, 32, 32).unwrap();
+        assert_eq!((hdr_thumb.width, hdr_thumb.height), (32, 16));
+        assert!(hdr_thumb.downsampled_from.is_none());
+    }
+
+    #[test]
+    fn still_decode_budget_rejects_byte_heavy_images_before_hard_pixel_limit() {
+        assert!(check_still_decode_budget(10000, 10000, 400_000_000).is_ok());
+        assert!(check_still_decode_budget(12000, 12000, 576_000_000).is_err());
+        assert!(
+            check_still_decode_budget(14000, 13000, 14000 * 13000).is_err(),
+            "pixel hard limit still applies to 1-byte-per-pixel images"
+        );
     }
 
     #[test]
