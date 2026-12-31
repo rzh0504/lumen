@@ -1,9 +1,24 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use async_channel::Receiver;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, prelude::*};
+
+const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ACTIVE_READERS: usize = 32;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ActiveReaderGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveReaderGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct InstanceServer {
     receiver: Receiver<Vec<PathBuf>>,
@@ -87,6 +102,7 @@ pub fn listen() -> io::Result<InstanceServer> {
     let name = name.as_str().to_ns_name::<GenericNamespaced>()?;
     let listener = ListenerOptions::new().name(name).create_sync()?;
     let (tx, rx) = async_channel::unbounded::<Vec<PathBuf>>();
+    let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("lumen-instance".into())
         .spawn(move || {
@@ -94,15 +110,31 @@ pub fn listen() -> io::Result<InstanceServer> {
                 let Ok(connection) = connection else {
                     continue;
                 };
-                let mut line = String::new();
-                if BufReader::new(connection).read_line(&mut line).is_err() {
+                if active.fetch_add(1, Ordering::Relaxed) >= MAX_ACTIVE_READERS {
+                    active.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
-                let Some(paths) = decode_paths(line.trim_end_matches(['\r', '\n'])) else {
-                    continue;
-                };
-                if tx.send_blocking(paths).is_err() {
-                    break;
+                let tx = tx.clone();
+                let active_readers = Arc::clone(&active);
+                if thread::Builder::new()
+                    .name("lumen-instance-conn".into())
+                    .spawn(move || {
+                        let _guard = ActiveReaderGuard(active_readers);
+                        // Windows named pipes do not support recv timeouts; concurrency
+                        // and byte caps bound stuck connections there.
+                        let _ = connection.set_recv_timeout(Some(REQUEST_READ_TIMEOUT));
+                        let mut reader = BufReader::new(connection).take(MAX_REQUEST_BYTES);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
+                            return;
+                        }
+                        if let Some(paths) = decode_paths(line.trim_end_matches(['\r', '\n'])) {
+                            let _ = tx.try_send(paths);
+                        }
+                    })
+                    .is_err()
+                {
+                    active.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         })?;
