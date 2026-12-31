@@ -204,6 +204,29 @@ impl LumenApp {
         self.update_slider_zoom(f32::from(event.position.x), window, cx);
     }
 
+    pub(super) fn on_slider_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.slider_drag {
+            return;
+        }
+        if event.pressed_button == Some(MouseButton::Left) {
+            self.update_slider_zoom(f32::from(event.position.x), window, cx);
+        } else {
+            self.end_slider_drag(cx);
+        }
+    }
+
+    pub(super) fn end_slider_drag(&mut self, cx: &mut Context<Self>) {
+        if self.slider_drag {
+            self.slider_drag = false;
+            cx.notify();
+        }
+    }
+
     pub(super) fn on_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -216,14 +239,6 @@ impl LumenApp {
         }
         if self.drag_editor(event, window, cx) {
             return;
-        }
-        if self.slider_drag {
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.slider_drag = false;
-            } else {
-                self.update_slider_zoom(f32::from(event.position.x), window, cx);
-                return;
-            }
         }
         if self.editor.is_some() || self.settings_open || self.displayed.is_none() {
             return;
@@ -294,7 +309,7 @@ impl LumenApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.slider_drag = false;
+        self.end_slider_drag(cx);
         self.end_save_dialog_quality_drag();
         self.finish_editor_drag(cx);
     }

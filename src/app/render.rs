@@ -885,6 +885,10 @@ impl Render for LumenApp {
             .on_action(cx.listener(Self::on_confirm_rename))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_slider_drag(cx)),
+            )
             .flex()
             .flex_col();
         root = match background {
@@ -1182,6 +1186,20 @@ impl Render for LumenApp {
                     }
             };
             root = root.child(render_toast(notice, bottom, cx));
+        }
+        // The bottom bar occludes the root. Keep tracking across controls until release.
+        if self.slider_drag {
+            root = root.child(
+                div()
+                    .id("zoom-slider-drag")
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size_full()
+                    .occlude()
+                    .cursor_pointer()
+                    .on_mouse_move(cx.listener(Self::on_slider_mouse_move)),
+            );
         }
         root
     }

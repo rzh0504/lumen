@@ -326,6 +326,7 @@ impl LumenApp {
             bounds_slot,
             cx.listener(Self::on_slider_mouse_down),
         )
+        .on_mouse_move(cx.listener(Self::on_slider_mouse_move))
         .w(px(SLIDER_WIDTH))
         .h(px(SLIDER_HEIGHT))
     }

@@ -385,9 +385,12 @@ impl LumenApp {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
-            if !this.window_active && this.popover.is_some() {
-                this.close_all_popovers(cx);
-                cx.notify();
+            if !this.window_active {
+                this.end_slider_drag(cx);
+                if this.popover.is_some() {
+                    this.close_all_popovers(cx);
+                    cx.notify();
+                }
             }
             this.sync_animation(cx);
         })
