@@ -163,36 +163,63 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         Vec::new()
     };
 
-    let canvas_options = vec![
-        (
-            "深色",
-            canvas == CanvasColor::Dark,
-            click(cx, |this, cx| {
-                this.mutate_settings(cx, |s| s.canvas = CanvasColor::Dark);
-            }),
-        ),
-        (
-            "纯黑",
-            canvas == CanvasColor::Black,
-            click(cx, |this, cx| {
-                this.mutate_settings(cx, |s| s.canvas = CanvasColor::Black);
-            }),
-        ),
-        (
-            "中性灰",
-            canvas == CanvasColor::Gray,
-            click(cx, |this, cx| {
-                this.mutate_settings(cx, |s| s.canvas = CanvasColor::Gray);
-            }),
-        ),
-        (
-            "浅色",
-            canvas == CanvasColor::Light,
-            click(cx, |this, cx| {
-                this.mutate_settings(cx, |s| s.canvas = CanvasColor::Light);
-            }),
-        ),
+    let colors = [
+        ("深色", CanvasColor::Dark),
+        ("纯黑", CanvasColor::Black),
+        ("中性灰", CanvasColor::Gray),
+        ("浅色", CanvasColor::Light),
     ];
+    let swatches = colors
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, color))| {
+            let selected = color == canvas;
+            let check = if color == CanvasColor::Light {
+                palette().accent_text
+            } else {
+                palette().accent
+            };
+            let sample = div()
+                .w(px(36.))
+                .h(px(26.))
+                .rounded(px(5.))
+                .bg(rgb(canvas_color(color)))
+                .border_1()
+                .border_color(rgb(palette().text_muted))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |swatch| {
+                    swatch
+                        .border_2()
+                        .border_color(rgb(palette().accent))
+                        .child(svg().path(ICON_CHECK).size(px(15.)).text_color(rgb(check)))
+                });
+            div()
+                .id(("set-canvas", index))
+                .w(px(44.))
+                .flex_none()
+                .py(px(4.))
+                .rounded(px(6.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(rgb(if selected {
+                    palette().accent
+                } else {
+                    palette().text_secondary
+                }))
+                .hover(|style| style.bg(rgb(palette().item_hover)))
+                .on_click(click(cx, move |this, cx| {
+                    this.mutate_settings(cx, |s| s.canvas = color)
+                }))
+                .child(sample)
+                .child(name)
+        });
+    let canvas_picker = div().flex().flex_wrap().gap(px(6.)).children(swatches);
 
     let font_button = div()
         .id("font-select")
@@ -203,7 +230,11 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .rounded(px(4.))
         .bg(rgb(palette().control_bg))
         .border_1()
-        .border_color(rgb(palette().border_strong))
+        .border_color(rgb(if font_list_open {
+            palette().accent
+        } else {
+            palette().border_strong
+        }))
         .flex()
         .items_center()
         .justify_between()
@@ -230,7 +261,7 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
 
     let mut font_card = card().child(row(
         "界面字体",
-        "应用于标题栏、工具栏与设置页文字；列表内按字体本身预览",
+        "用于标题栏、工具栏和设置页。展开列表可预览字体。",
         font_button,
     ));
     if font_list_open && !font_names.is_empty() {
@@ -250,12 +281,17 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                 .id(("font-item", index))
                 .h(px(32.))
                 .flex_none()
-                .px(px(16.))
+                .mx(px(6.))
+                .px(px(10.))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
                 .cursor_pointer()
+                .when(selected, |item| {
+                    item.bg(rgb(palette().accent).opacity(0.10))
+                })
                 .hover(|style| style.bg(rgb(palette().item_hover)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                     this.font_list_open = false;
@@ -290,19 +326,19 @@ fn appearance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(page_header("外观", "界面字体与画布背景"))
-        .child(section_label("字体"))
+        .child(page_header("外观", "自定义看图窗口的显示效果"))
+        .child(section_label("界面"))
         .child(font_card)
-        .child(section_label("画布"))
+        .child(div().h(px(8.)))
         .child(group(vec![row(
-            "查看图片时的背景色",
-            "衬托图片画面的底色，不影响界面主题",
-            super::segmented("set-canvas", 26.0, canvas_options),
+            "画布背景",
+            "仅改变图片周围的底色，界面主题保持不变。",
+            canvas_picker,
         )]))
         .child(section_label("窗口"))
         .child(group(vec![row(
             "记住窗口位置和大小",
-            "下次启动时恢复上次关闭时的窗口位置与尺寸",
+            "下次启动时恢复上次的窗口布局。",
             toggle(
                 "set-remember-window",
                 remember_window,
