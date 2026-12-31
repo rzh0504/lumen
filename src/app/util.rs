@@ -8,6 +8,14 @@ pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+// The selected path can change before the new image is visible.
+pub(super) fn ready_file_path<'a>(
+    target: Option<&Path>,
+    displayed: Option<&'a Path>,
+) -> Option<&'a Path> {
+    displayed.filter(|path| Some(*path) == target)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DeleteSelection {
     DeletedSelected(Option<usize>),
@@ -125,4 +133,19 @@ pub(super) fn empty_state(
         );
     }
     element
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_actions_require_the_selected_image_to_be_visible() {
+        let a = Some(Path::new("a.jpg"));
+        let b = Some(Path::new("b.jpg"));
+        assert_eq!(ready_file_path(a, None), None);
+        assert_eq!(ready_file_path(b, a), None);
+        assert_eq!(ready_file_path(None, a), None);
+        assert_eq!(ready_file_path(b, b), b);
+    }
 }

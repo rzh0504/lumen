@@ -69,6 +69,15 @@ impl LumenApp {
         })
     }
 
+    pub(super) fn file_action_path(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let displayed = self.displayed.as_ref().map(|image| image.path.as_path());
+        let path = ready_file_path(self.target.as_deref(), displayed).map(Path::to_owned);
+        if path.is_none() && self.target.is_some() {
+            self.set_info_notice("图片仍在加载，请稍后再操作".into(), cx);
+        }
+        path
+    }
+
     pub(super) fn modal_open(&self) -> bool {
         self.rename_dialog.is_some()
             || self.save_dialog.is_some()
@@ -357,7 +366,7 @@ impl LumenApp {
     }
 
     pub(super) fn delete_current_image(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+        let Some(path) = self.file_action_path(cx) else {
             return;
         };
         self.close_all_popovers(cx);

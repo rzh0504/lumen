@@ -22,7 +22,7 @@ impl LumenApp {
         if self.settings_open || self.borderless || self.modal_open() {
             return;
         }
-        let Some(path) = self.current_path().map(Path::to_path_buf) else {
+        let Some(path) = self.file_action_path(cx) else {
             return;
         };
         let stem = path
