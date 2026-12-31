@@ -15,6 +15,9 @@ fn click(
     Box::new(cx.listener(move |this: &mut LumenApp, _: &ClickEvent, _window, cx| f(this, cx)))
 }
 
+const SIDEBAR_WIDTH: f32 = 184.;
+const MAX_CONTENT_WIDTH: f32 = 840.;
+
 pub(super) fn render(app: &mut LumenApp, width: f32, cx: &mut Context<LumenApp>) -> Div {
     let section = app.settings_section;
     let compact = width < 760.;
@@ -25,11 +28,13 @@ pub(super) fn render(app: &mut LumenApp, width: f32, cx: &mut Context<LumenApp>)
     } else {
         32.
     };
+    let sidebar_width = if compact { 0. } else { SIDEBAR_WIDTH };
+    let content_width = (width - sidebar_width - padding * 2.).min(MAX_CONTENT_WIDTH);
     let content = match section {
         SettingsSection::General => appearance_section(app, cx),
         SettingsSection::Browsing => browsing_section(app, cx),
         SettingsSection::Performance => performance_section(app, cx),
-        SettingsSection::Associations => associations_section(app, cx),
+        SettingsSection::Associations => associations_section(app, content_width, cx),
         SettingsSection::About => about_section(app, cx),
     };
     div()
@@ -52,7 +57,7 @@ pub(super) fn render(app: &mut LumenApp, width: f32, cx: &mut Context<LumenApp>)
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(840.))
+                        .max_w(px(MAX_CONTENT_WIDTH))
                         .flex_none()
                         .pt(px(if compact { 16. } else { 28. }))
                         .pb(px(32.))
@@ -83,7 +88,7 @@ fn navigation(
         .border_color(rgb(palette().border))
         .when(compact, |nav| nav.p(px(6.)).border_b_1())
         .when(!compact, |nav| {
-            nav.w(px(184.))
+            nav.w(px(SIDEBAR_WIDTH))
                 .px(px(10.))
                 .py(px(18.))
                 .flex_col()
@@ -557,7 +562,7 @@ fn performance_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         )]))
 }
 
-fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
+fn associations_section(app: &mut LumenApp, width: f32, cx: &mut Context<LumenApp>) -> Div {
     let exe_path = std::env::current_exe()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知".into());
@@ -588,7 +593,7 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(palette().text_muted))
+                        .text_color(rgb(palette().accent))
                         .child(format!("已选 {selected_count} / {total_count}")),
                 )
                 .child(text_button(
@@ -611,7 +616,9 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                 )),
         );
 
-    let mut categories = div().flex().flex_col();
+    // Reserve 12 px on each side and an 8 px gap between format tiles.
+    let columns = ((width - 26. + 8.) / (164. + 8.)).floor().clamp(1., 4.) as u16;
+    let mut categories = card().p(px(12.)).gap(px(10.));
     for category in formats::FORMAT_CATEGORIES {
         let items: Vec<Stateful<Div>> = category
             .formats
@@ -634,24 +641,20 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         categories = categories
             .child(
                 div()
-                    .pt(px(10.))
-                    .pb(px(6.))
                     .text_size(px(12.))
-                    .text_color(rgb(palette().text_muted))
+                    .text_color(rgb(palette().text_secondary))
                     .child(category.label),
             )
-            .child(
-                card()
-                    .p(px(12.))
-                    .child(div().flex().flex_wrap().gap(px(8.)).children(items)),
-            );
+            .child(div().grid().grid_cols(columns).gap(px(8.)).children(items));
     }
 
     div()
         .flex()
         .flex_col()
-        .child(page_header("文件关联", "资源管理器「打开方式」集成"))
-        .child(section_label("注册"))
+        .child(page_header("文件关联", "在资源管理器中使用 Lumen 打开图片"))
+        .child(select_header)
+        .child(categories)
+        .child(section_label("注册到「打开方式」"))
         .child(
             card()
                 .px(px(16.))
@@ -659,26 +662,10 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette().text))
-                        .child("注册到「打开方式」"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().text_muted))
-                        .child(
-                            "仅写入所选格式到当前用户注册表（HKCU\\Software\\Classes），不会修改系统默认打开程序",
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().text_muted))
-                        .child(
-                            "Windows 10/11 已固定默认应用时，注册后需点「设为默认…」或右键「打开方式」选择 Lumen 并勾选始终使用",
-                        ),
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(rgb(palette().text_secondary))
+                        .child("仅为当前用户注册所选格式，保留现有默认应用。若要默认使用 Lumen，请在注册后点击「设为默认…」。"),
                 )
                 .child(
                     div()
@@ -710,10 +697,12 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
                         )),
                 ),
         )
-        .child(select_header)
-        .child(categories)
         .child(section_label("程序位置"))
-        .child(group(vec![row("Lumen 可执行文件", exe_path, div())]))
+        .child(card().p(px(14.)).child(
+            div().id("settings-exe-path").truncate().text_size(px(12.5))
+                .text_color(rgb(palette().text_secondary))
+                .tooltip(super::hint(exe_path.clone())).child(exe_path)
+        ))
 }
 
 fn about_section(app: &LumenApp, cx: &mut Context<LumenApp>) -> Div {
@@ -1004,24 +993,16 @@ fn format_option(
         .join(" ");
     div()
         .id(id)
-        .min_h(px(34.))
-        .max_w_full()
-        .py(px(6.))
+        .min_w(px(0.))
+        .py(px(8.))
         .px(px(10.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(if selected {
-            palette().accent
+        .rounded(px(6.))
+        .bg(if selected {
+            rgb(palette().accent).opacity(0.08)
         } else {
-            palette().border
-        }))
-        .bg(rgb(if selected {
-            palette().control_bg
-        } else {
-            palette().surface
-        }))
+            rgb(palette().surface)
+        })
         .flex()
-        .flex_none()
         .items_center()
         .gap(px(8.))
         .cursor_pointer()
@@ -1057,17 +1038,25 @@ fn format_option(
         )
         .child(
             div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette().text))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(palette().text_muted))
+                .flex_1()
                 .min_w(px(0.))
-                .child(ext_text),
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette().text))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(palette().text_secondary))
+                        .child(ext_text),
+                ),
         )
 }
 
