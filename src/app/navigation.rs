@@ -191,7 +191,7 @@ impl LumenApp {
         mutate(&mut self.settings);
         self.settings.normalize();
         if let Err(err) = self.settings.save() {
-            self.show_notice(format!("保存设置失败：{err:#}"), true, cx);
+            self.set_error_notice(format!("保存设置失败：{err:#}"), cx);
         }
         if old.cache_budget_mb != self.settings.cache_budget_mb {
             self.evict_cache(cx);
@@ -364,6 +364,44 @@ impl LumenApp {
         cx.notify();
     }
 
+    pub(super) fn include_saved_file(
+        &mut self,
+        path: &Path,
+        replaced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if replaced {
+            // The destination may still be cached from a previously viewed folder.
+            let cached = self.cache.keys().find(|key| paths_match(key, path)).cloned();
+            if let Some(key) = cached
+                && let Some(entry) = self.cache.remove(&key)
+            {
+                self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+                self.drop_cache_entry(entry, cx);
+            }
+        }
+        let Some(selected) = self.target.clone() else {
+            return;
+        };
+        let Some(dir) = selected.parent() else {
+            return;
+        };
+        if !path.parent().is_some_and(|parent| paths_match(parent, dir)) {
+            return;
+        }
+        if replaced && image_index(&self.entries, path).is_some() {
+            self.reset_thumbs(cx);
+        } else if !self.entries.iter().any(|entry| entry == path) {
+            self.index = insert_saved_file(&mut self.entries, self.index, path.to_owned());
+        }
+        self.ensure_visible_thumbs(cx);
+        if self.dir.is_none() {
+            // A scan started before the export might not include the new file.
+            self.open_generation += 1;
+            self.scan_neighbors(dir.to_owned(), selected, cx);
+        }
+    }
+
     // ----- navigation -----
 
     pub(super) fn show_index(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -461,6 +499,15 @@ impl LumenApp {
     }
 }
 
+fn insert_saved_file(entries: &mut Vec<PathBuf>, selected: usize, path: PathBuf) -> usize {
+    let name = display_name(&path);
+    let pos = entries.partition_point(|other| {
+        scan::natural_cmp(&display_name(other), &name).is_lt()
+    });
+    entries.insert(pos, path);
+    selected + usize::from(pos <= selected)
+}
+
 fn image_index(entries: &[PathBuf], path: &Path) -> Option<usize> {
     entries
         .iter()
@@ -471,6 +518,16 @@ fn image_index(entries: &[PathBuf], path: &Path) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserting_saved_files_keeps_the_original_selected() {
+        let mut entries = vec![PathBuf::from("1.jpg"), PathBuf::from("10.jpg")];
+        let index = insert_saved_file(&mut entries, 1, "2.jpg".into());
+        assert_eq!(index, 2);
+        assert_eq!(entries[1], Path::new("2.jpg"));
+        let index = insert_saved_file(&mut entries, index, "11.jpg".into());
+        assert_eq!(entries[index], Path::new("10.jpg"));
+    }
 
     #[test]
     fn background_scan_locates_the_requested_image_after_natural_sorting() {

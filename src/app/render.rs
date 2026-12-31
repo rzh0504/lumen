@@ -1447,7 +1447,7 @@ impl Render for LumenApp {
                         0.0
                     }
             };
-            root = root.child(render_toast(&notice.message, notice.error, bottom));
+            root = root.child(render_toast(notice, bottom, cx));
         }
         root
     }

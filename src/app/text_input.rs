@@ -44,6 +44,15 @@ impl TextInput {
         }
     }
 
+    pub(super) fn set_text_and_select_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = single_line(text).into();
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_x = px(0.);
+        cx.notify();
+    }
+
     pub(super) fn text(&self) -> &str {
         &self.content
     }

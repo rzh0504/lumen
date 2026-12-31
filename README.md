@@ -39,6 +39,7 @@ Launching `lumen` again forwards the file to the running window.
 
 ## Notes
 
+- Save As suggests `_copy` for same-name copies and `_edited` for edits, adding `_2`, `_3` and so on to avoid collisions. Exports in the current folder appear in the filmstrip. Click 打开 in the success message to view the saved file.
 - The window uses a custom-drawn title bar (drag, double-click maximize, Snap layouts, minimize / maximize / close are native Windows behaviors).
 - Layout follows Windows 11 Photos: title bar, viewer, filmstrip (multi-image folders) and bottom bar with metadata, zoom slider and zoom presets.
 - Borderless mode pins the image directly on the screen as an always-on-top transparent window: no frame, shadow or background, so transparent pixels show the desktop. Entering borderless keeps the image at its current on-screen size and zoom (the window wraps the displayed image instead of expanding to the screen). The window always matches the scaled image: zooming (wheel at cursor, `+`/`-`, double click) scales the image and its window together, `0` fits within the original window's viewer area around the current center, dragging moves the pinned image, and switching images re-fits within that same area. Only the filename, zoom percentage and pin / minimize / exit buttons appear when the pointer approaches the top edge of the image, and previous / next buttons appear near the left / right edges; source pixels (including any baked borders) are kept as-is, and F11 and right-click menu are inactive while borderless.

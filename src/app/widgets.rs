@@ -278,8 +278,8 @@ pub(super) fn render_zoom_osd(text: &str, bottom: f32) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElement {
-    let (background, border, icon_color, icon) = if error {
+pub(super) fn render_toast(notice: &Notice, bottom: f32, cx: &mut Context<LumenApp>) -> AnyElement {
+    let (background, border, icon_color, icon) = if notice.error {
         (
             palette().toast_error_bg,
             palette().toast_error_border,
@@ -304,6 +304,8 @@ pub(super) fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElemen
         .child(
             div()
                 .h(px(40.))
+                .max_w_full()
+                .mx(px(8.))
                 .px(px(14.))
                 .flex()
                 .items_center()
@@ -317,8 +319,27 @@ pub(super) fn render_toast(message: &str, error: bool, bottom: f32) -> AnyElemen
                     div()
                         .text_size(px(12.5))
                         .text_color(rgb(palette().text))
-                        .child(message.to_owned()),
-                ),
+                        .truncate()
+                        .min_w(px(0.))
+                        .child(notice.message.clone()),
+                )
+                .when_some(notice.saved_path.clone(), |toast, path| {
+                    toast.child(
+                        div()
+                            .id("open-export")
+                            .flex_none()
+                            .occlude()
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette().accent))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                if !this.modal_open() && !this.settings_open {
+                                    this.open_path(path.clone(), cx);
+                                }
+                            }))
+                            .child("打开"),
+                    )
+                }),
         )
         .into_any_element()
 }

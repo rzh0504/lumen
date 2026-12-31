@@ -64,6 +64,7 @@ impl SaveSourceInfo {
 pub(super) struct SaveDialog {
     source: PathBuf,
     stem_input: Entity<TextInput>,
+    suggested_stem: String,
     dir: PathBuf,
     format: OutputFormat,
     tab: SaveTab,
@@ -81,6 +82,22 @@ pub(super) struct SaveDialog {
 }
 
 impl SaveDialog {
+    fn refresh_name(&mut self, cx: &mut Context<LumenApp>) {
+        let input = self.stem_input.read(cx);
+        if input.is_composing() || input.text() != self.suggested_stem {
+            return;
+        }
+        self.suggested_stem = suggested_stem(
+            &self.source,
+            &self.dir,
+            self.format,
+            self.source_info.edited,
+        );
+        self.stem_input.update(cx, |input, cx| {
+            input.set_text_and_select_all(&self.suggested_stem, cx);
+        });
+    }
+
     fn encode_options(&self) -> EncodeOptions {
         EncodeOptions {
             format: self.format,
@@ -114,12 +131,6 @@ impl LumenApp {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let stem = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| display_name(&path));
-        let input = cx.new(|cx| TextInput::new(cx, stem));
-        window.focus(&input.read(cx).focus_handle(cx), cx);
         let draft = self.editor.as_ref().map(|editor| editor.preview());
         let source_info = SaveSourceInfo::capture(displayed, draft);
         let edited = source_info.edited;
@@ -128,10 +139,14 @@ impl LumenApp {
         } else {
             (OutputFormat::Original, Estimate::Ready(displayed.file_size))
         };
+        let suggested_stem = suggested_stem(&path, &dir, initial_format, edited);
+        let input = cx.new(|cx| TextInput::new(cx, &suggested_stem));
+        window.focus(&input.read(cx).focus_handle(cx), cx);
         self.close_all_popovers(cx);
         self.save_dialog = Some(SaveDialog {
             source: path,
             stem_input: input,
+            suggested_stem,
             dir,
             format: initial_format,
             tab: SaveTab::Simple,
@@ -211,7 +226,7 @@ impl LumenApp {
         }
         let image = dialog.source_info.image.clone();
         let window_handle = self.window_handle;
-        let dest_name = display_name(&dest);
+        let saved_path = dest.clone();
         if let Some(dialog) = self.save_dialog.as_mut() {
             dialog.saving = true;
             dialog.error = None;
@@ -249,7 +264,13 @@ impl LumenApp {
                         if edited {
                             this.close_editor(cx);
                         }
-                        this.set_info_notice(format!("已另存为 {dest_name}"), cx);
+                        this.include_saved_file(&saved_path, confirmed_overwrite, cx);
+                        this.show_notice(
+                            format!("已另存为 {}", display_name(&saved_path)),
+                            false,
+                            Some(saved_path),
+                            cx,
+                        );
                         cx.defer(move |cx| {
                             let _ = window_handle.update(cx, |this, window, cx| {
                                 window.focus(&this.focus_handle, cx);
@@ -354,6 +375,7 @@ impl LumenApp {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(dialog) = this.save_dialog.as_mut() {
                             dialog.dir = dir;
+                            dialog.refresh_name(cx);
                             dialog.confirmed_overwrite = None;
                             dialog.error = None;
                             cx.notify();
@@ -435,6 +457,26 @@ fn click(
     f: impl Fn(&mut LumenApp, &mut Context<LumenApp>) + 'static,
 ) -> ClickHandler {
     Box::new(cx.listener(move |this: &mut LumenApp, _: &ClickEvent, _window, cx| f(this, cx)))
+}
+
+fn suggested_stem(source: &Path, dir: &Path, format: OutputFormat, edited: bool) -> String {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = format.extension(source);
+    let destination = |name: &str| dir.join(format!("{name}.{extension}"));
+    let base = if edited {
+        format!("{stem}_edited")
+    } else if fileops::same_path_ignore_case(&destination(&stem), source) {
+        format!("{stem}_copy")
+    } else {
+        stem.into_owned()
+    };
+    let mut name = base.clone();
+    let mut number = 2;
+    while destination(&name).exists() {
+        name = format!("{base}_{number}");
+        number += 1;
+    }
+    name
 }
 
 fn edited_output_format(path: &Path) -> OutputFormat {
@@ -528,6 +570,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
                             return false;
                         }
                         dialog.format = option;
+                        dialog.refresh_name(cx);
                         dialog.confirmed_overwrite = None;
                         dialog.error = None;
                         true
@@ -903,6 +946,28 @@ fn small_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggests_free_names_for_copies_edits_and_conversions() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let src = dir.join("海边.01.jpg");
+        let name = |format, edited| suggested_stem(&src, dir, format, edited);
+        assert_eq!(name(OutputFormat::Original, false), "海边.01_copy");
+        assert_eq!(name(OutputFormat::Jpeg, true), "海边.01_edited");
+        assert_eq!(name(OutputFormat::Png, false), "海边.01");
+        std::fs::write(dir.join("海边.01_edited.jpg"), []).unwrap();
+        std::fs::write(dir.join("海边.01_edited_2.jpg"), []).unwrap();
+        std::fs::write(dir.join("海边.01.png"), []).unwrap();
+        assert_eq!(name(OutputFormat::Jpeg, true), "海边.01_edited_3");
+        assert_eq!(name(OutputFormat::Png, true), "海边.01_edited");
+        assert_eq!(name(OutputFormat::Png, false), "海边.01_2");
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            suggested_stem(&src, other.path(), OutputFormat::Original, false),
+            "海边.01"
+        );
+    }
 
     #[test]
     fn export_uses_draft_pixels_and_preserves_the_original() {

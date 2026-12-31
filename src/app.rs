@@ -185,6 +185,7 @@ enum BorderlessSide {
 struct Notice {
     message: String,
     error: bool,
+    saved_path: Option<PathBuf>,
 }
 
 enum Popover {
@@ -466,15 +467,25 @@ impl LumenApp {
 
     // ----- notices -----
 
-    fn show_notice(&mut self, message: String, error: bool, cx: &mut Context<Self>) {
+    fn show_notice(
+        &mut self,
+        message: String,
+        error: bool,
+        saved_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.notice_generation += 1;
         let generation = self.notice_generation;
-        self.notice = Some(Notice { message, error });
-        let delay = if error {
+        let delay = if error || saved_path.is_some() {
             Duration::from_millis(4200)
         } else {
             Duration::from_millis(2600)
         };
+        self.notice = Some(Notice {
+            message,
+            error,
+            saved_path,
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
@@ -489,11 +500,11 @@ impl LumenApp {
     }
 
     fn set_error_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.show_notice(message, true, cx);
+        self.show_notice(message, true, None, cx);
     }
 
     fn set_info_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.show_notice(message, false, cx);
+        self.show_notice(message, false, None, cx);
     }
 
     fn clear_preview(&mut self, cx: &mut Context<Self>) {
