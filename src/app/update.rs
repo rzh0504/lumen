@@ -332,7 +332,7 @@ impl LumenApp {
     }
 
     pub(super) fn apply_downloaded_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || !self.edited_paths.is_empty() {
+        if self.editor.as_ref().is_some_and(|editor| editor.is_dirty()) {
             if let Some(dialog) = &mut self.update_dialog {
                 dialog.error =
                     Some("当前有未保存的图片编辑，请先保存或放弃编辑后再重启更新".into());

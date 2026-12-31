@@ -519,7 +519,7 @@ impl LumenApp {
                         .child(format!("{} × {}", width, height)),
                 );
             }
-            if displayed.edited {
+            if self.editor.as_ref().is_some_and(editor::Editor::is_dirty) {
                 left = left.child(
                     div()
                         .flex_none()

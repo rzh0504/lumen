@@ -410,7 +410,6 @@ impl LumenApp {
         }
         self.thumb_failed.remove(&path);
         self.preload_skipped.remove(&path);
-        self.edited_paths.remove(&path);
         self.in_flight.remove(&path);
         let Some(index) = removed else {
             self.set_info_notice(format!("已删除 {}", display_name(&path)), cx);

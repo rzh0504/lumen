@@ -317,7 +317,6 @@ impl LumenApp {
                 self.sync_animation(cx);
             }
         } else {
-            let edited = self.edited_paths.contains(&path);
             let previous = self.displayed.replace(Displayed {
                 path,
                 image,
@@ -327,7 +326,6 @@ impl LumenApp {
                 downsampled_from,
                 format_label,
                 file_size,
-                edited,
             });
             if let Some(previous) = previous {
                 if !self.cache_uses_image(previous.image.id) {

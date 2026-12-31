@@ -464,20 +464,26 @@ impl LumenApp {
         }
     }
 
+    fn can_zoom(&self) -> bool {
+        !self.settings_open
+            && self.save_dialog.is_none()
+            && (!self.modal_open() || self.editor.is_some())
+    }
+
     pub(super) fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
+        if self.can_zoom() {
             self.zoom_in_step(window, cx);
         }
     }
 
     pub(super) fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open && (!self.modal_open() || self.editor.is_some()) {
+        if self.can_zoom() {
             self.zoom_out_step(window, cx);
         }
     }
 
     pub(super) fn on_zoom_fit(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
+        if !self.can_zoom() {
             return;
         }
         if self.borderless {
@@ -495,7 +501,7 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_open || (self.modal_open() && self.editor.is_none()) {
+        if !self.can_zoom() {
             return;
         }
         if self.borderless {

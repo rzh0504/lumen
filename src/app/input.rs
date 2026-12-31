@@ -210,13 +210,14 @@ impl LumenApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.save_dialog.is_some() {
+            self.drag_save_dialog_quality(event, cx);
+            return;
+        }
         if self.drag_editor(event, window, cx) {
             return;
         }
         if self.editor.is_some() {
-            return;
-        }
-        if self.drag_save_dialog_quality(event, cx) {
             return;
         }
         if self.slider_drag {

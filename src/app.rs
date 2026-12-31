@@ -145,7 +145,6 @@ struct Displayed {
     downsampled_from: Option<(u32, u32)>,
     format_label: String,
     file_size: u64,
-    edited: bool,
 }
 
 struct DragState {
@@ -226,7 +225,6 @@ pub struct LumenApp {
     rename_dialog: Option<dialogs::RenameDialog>,
     save_dialog: Option<save_dialog::SaveDialog>,
     editor: Option<editor::Editor>,
-    edited_paths: HashSet<PathBuf>,
     entries: Vec<PathBuf>,
     dir: Option<PathBuf>,
     index: usize,
@@ -327,7 +325,6 @@ impl LumenApp {
             rename_dialog: None,
             save_dialog: None,
             editor: None,
-            edited_paths: HashSet::new(),
             entries: Vec::new(),
             dir: None,
             index: 0,
@@ -448,6 +445,10 @@ impl LumenApp {
             while let Ok(batch) = receiver.recv().await {
                 let updated = this.update_in(cx, |this, window, cx| {
                     window.activate_window();
+                    if this.editor.as_ref().is_some_and(editor::Editor::is_dirty) {
+                        this.set_info_notice("请先保存或取消当前编辑，再打开其他图片".into(), cx);
+                        return;
+                    }
                     this.cancel_editor(window, cx);
                     this.cancel_rename_dialog(window, cx);
                     this.cancel_save_dialog(window, cx);

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
@@ -14,7 +15,7 @@ use lumen::core::fileops;
 
 use super::dialogs::dialog_button;
 use super::text_input::TextInput;
-use super::{ClickHandler, LumenApp, display_name, format_bytes};
+use super::{ClickHandler, Displayed, LumenApp, display_name, format_bytes};
 use crate::theme::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ enum Estimate {
 
 #[derive(Clone)]
 struct SaveSourceInfo {
+    image: Arc<gpui::RenderImage>,
+    edited: bool,
     width: u32,
     height: u32,
     file_size: u64,
@@ -40,9 +43,26 @@ struct SaveSourceInfo {
     downsampled_from: Option<(u32, u32)>,
 }
 
+impl SaveSourceInfo {
+    fn capture(displayed: &Displayed, draft: Option<Arc<gpui::RenderImage>>) -> Self {
+        let edited = draft.is_some();
+        let image = draft.unwrap_or_else(|| displayed.image.clone());
+        let size = image.size(0);
+        Self {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            file_size: displayed.file_size,
+            format_label: displayed.format_label.clone(),
+            frame_count: image.frame_count(),
+            downsampled_from: displayed.downsampled_from,
+            image,
+            edited,
+        }
+    }
+}
+
 pub(super) struct SaveDialog {
     source: PathBuf,
-    edited: bool,
     stem_input: Entity<TextInput>,
     dir: PathBuf,
     format: OutputFormat,
@@ -73,11 +93,7 @@ impl SaveDialog {
 
 impl LumenApp {
     pub(super) fn open_save_dialog(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        if self.settings_open
-            || self.rename_dialog.is_some()
-            || self.save_dialog.is_some()
-            || self.editor.is_some()
-        {
+        if self.settings_open || self.rename_dialog.is_some() || self.save_dialog.is_some() {
             return;
         }
         if self.borderless {
@@ -104,24 +120,17 @@ impl LumenApp {
             .unwrap_or_else(|| display_name(&path));
         let input = cx.new(|cx| TextInput::new(cx, stem));
         window.focus(&input.read(cx).focus_handle(cx), cx);
-        let edited = displayed.edited;
+        let draft = self.editor.as_ref().map(|editor| editor.preview());
+        let source_info = SaveSourceInfo::capture(displayed, draft);
+        let edited = source_info.edited;
         let (initial_format, initial_estimate) = if edited {
             (edited_output_format(&path), Estimate::Pending)
         } else {
             (OutputFormat::Original, Estimate::Ready(displayed.file_size))
         };
-        let source_info = SaveSourceInfo {
-            width: displayed.width,
-            height: displayed.height,
-            file_size: displayed.file_size,
-            format_label: displayed.format_label.clone(),
-            frame_count: displayed.image.frame_count(),
-            downsampled_from: displayed.downsampled_from,
-        };
         self.close_all_popovers(cx);
         self.save_dialog = Some(SaveDialog {
             source: path,
-            edited,
             stem_input: input,
             dir,
             format: initial_format,
@@ -153,7 +162,7 @@ impl LumenApp {
             return;
         }
         self.save_dialog = None;
-        window.focus(&self.focus_handle, cx);
+        self.refocus_editor(window, cx);
         cx.notify();
     }
 
@@ -176,7 +185,7 @@ impl LumenApp {
             return;
         }
         let source = dialog.source.clone();
-        let edited = dialog.edited;
+        let edited = dialog.source_info.edited;
         let format = dialog.format;
         if edited && format == OutputFormat::Original {
             self.set_save_dialog_error("编辑后的图片需要选择输出格式".into(), cx);
@@ -200,13 +209,7 @@ impl LumenApp {
             self.set_save_dialog_error("已存在同名文件，再次点击「另存为」将覆盖".into(), cx);
             return;
         }
-        let image = if format == OutputFormat::Original {
-            None
-        } else {
-            self.displayed
-                .as_ref()
-                .map(|displayed| displayed.image.clone())
-        };
+        let image = dialog.source_info.image.clone();
         let window_handle = self.window_handle;
         let dest_name = display_name(&dest);
         if let Some(dialog) = self.save_dialog.as_mut() {
@@ -222,7 +225,6 @@ impl LumenApp {
                             .map_err(|err| anyhow!("写入 {} 失败：{err:#}", dest.display()))
                     }
                     _ => {
-                        let image = image.ok_or_else(|| anyhow!("当前图片不可用"))?;
                         let size = image.size(0);
                         let bytes = image.as_bytes(0).context("读取像素失败")?;
                         let data = encode::encode_bgra(
@@ -244,6 +246,9 @@ impl LumenApp {
                 match result {
                     Ok(()) => {
                         this.save_dialog = None;
+                        if edited {
+                            this.close_editor(cx);
+                        }
                         this.set_info_notice(format!("已另存为 {dest_name}"), cx);
                         cx.defer(move |cx| {
                             let _ = window_handle.update(cx, |this, window, cx| {
@@ -270,6 +275,7 @@ impl LumenApp {
         };
         dialog.estimate_generation += 1;
         let generation = dialog.estimate_generation;
+        let input_id = dialog.stem_input.entity_id();
         if dialog.format == OutputFormat::Original {
             dialog.estimate = Estimate::Ready(dialog.source_info.file_size);
             cx.notify();
@@ -277,17 +283,7 @@ impl LumenApp {
         }
         let options = dialog.encode_options();
         dialog.estimate = Estimate::Pending;
-        let Some(image) = self
-            .displayed
-            .as_ref()
-            .map(|displayed| displayed.image.clone())
-        else {
-            if let Some(dialog) = self.save_dialog.as_mut() {
-                dialog.estimate = Estimate::Failed;
-            }
-            cx.notify();
-            return;
-        };
+        let image = dialog.source_info.image.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -295,9 +291,10 @@ impl LumenApp {
                 .await;
             let current = this
                 .update(cx, |this, _| {
-                    this.save_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.estimate_generation == generation)
+                    this.save_dialog.as_ref().is_some_and(|dialog| {
+                        dialog.stem_input.entity_id() == input_id
+                            && dialog.estimate_generation == generation
+                    })
                 })
                 .unwrap_or(false);
             if !current {
@@ -319,7 +316,9 @@ impl LumenApp {
                 let Some(dialog) = this.save_dialog.as_mut() else {
                     return;
                 };
-                if dialog.estimate_generation != generation {
+                if dialog.stem_input.entity_id() != input_id
+                    || dialog.estimate_generation != generation
+                {
                     return;
                 }
                 dialog.estimate = match result {
@@ -457,7 +456,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> AnyEleme
         return div().into_any_element();
     };
     let format = dialog.format;
-    let edited = dialog.edited;
+    let edited = dialog.source_info.edited;
     let tab = dialog.tab;
     let quality = dialog.quality;
     let png_compression = dialog.png_compression;
@@ -899,4 +898,37 @@ fn small_button(
         .hover(|style| style.bg(rgb(palette().item_hover)))
         .on_click(on_click)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_uses_draft_pixels_and_preserves_the_original() {
+        let image = |w, h| {
+            let frame = image::Frame::new(image::RgbaImage::new(w, h));
+            Arc::new(gpui::RenderImage::new(vec![frame]))
+        };
+        let original = Displayed {
+            path: "source.png".into(),
+            image: image(4, 3),
+            preview: None,
+            width: 4,
+            height: 3,
+            downsampled_from: None,
+            format_label: "PNG".into(),
+            file_size: 120,
+        };
+        let draft = image(2, 1);
+        let export = SaveSourceInfo::capture(&original, Some(draft.clone()));
+        assert!(export.edited);
+        assert!(Arc::ptr_eq(&export.image, &draft));
+        assert_eq!((export.width, export.height), (2, 1));
+
+        let reopened = SaveSourceInfo::capture(&original, None);
+        assert!(!reopened.edited);
+        assert!(Arc::ptr_eq(&reopened.image, &original.image));
+        assert_eq!((reopened.width, reopened.height), (4, 3));
+    }
 }

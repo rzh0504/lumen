@@ -314,14 +314,22 @@ impl Editor {
         self.dirty = false;
     }
 
-    fn release_transient_images(self, keep_current: bool, cx: &mut Context<LumenApp>) {
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(super) fn preview(&self) -> Arc<RenderImage> {
+        self.preview.clone()
+    }
+
+    fn release_transient_images(self, cx: &mut Context<LumenApp>) {
         let initial_id = self.initial.id;
         let current_id = self.preview.id;
-        if !keep_current && current_id != initial_id {
+        if current_id != initial_id {
             cx.drop_image(self.preview, None);
         }
         for (_, _, snapshot) in self.history {
-            if snapshot.id != initial_id && (!keep_current || snapshot.id != current_id) {
+            if snapshot.id != initial_id && snapshot.id != current_id {
                 cx.drop_image(snapshot, None);
             }
         }
@@ -420,95 +428,30 @@ impl LumenApp {
         self.open_editor(tool, window, cx);
     }
 
-    pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
+    pub(super) fn close_editor(&mut self, cx: &mut Context<LumenApp>) {
         if let Some(editor) = self.editor.take() {
-            editor.release_transient_images(false, cx);
-            window.focus(&self.focus_handle, cx);
+            editor.release_transient_images(cx);
             cx.notify();
         }
     }
 
+    pub(super) fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
+        self.close_editor(cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
     pub(super) fn confirm_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
-        let Some(editor) = self.editor.take() else {
+        let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        if editor.busy {
-            self.editor = Some(editor);
+        if editor.busy || editor.dragging() {
             return;
         }
         if !editor.dirty {
-            editor.release_transient_images(false, cx);
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+            self.cancel_editor(window, cx);
             return;
         }
-        let Some(path) = self.current_path().map(Path::to_path_buf) else {
-            editor.release_transient_images(false, cx);
-            return;
-        };
-        let edited_image = editor.preview.clone();
-        let edited_width = editor.width;
-        let edited_height = editor.height;
-        editor.release_transient_images(true, cx);
-        let downsampled_from = self
-            .displayed
-            .as_ref()
-            .and_then(|displayed| displayed.downsampled_from);
-        let format_label = self
-            .displayed
-            .as_ref()
-            .map(|displayed| displayed.format_label.clone())
-            .unwrap_or_default();
-        let file_size = self
-            .displayed
-            .as_ref()
-            .map(|displayed| displayed.file_size)
-            .unwrap_or(0);
-        self.edited_paths.insert(path.clone());
-        let mut old_displayed_image = None;
-        let mut old_displayed_preview = None;
-        if let Some(displayed) = self.displayed.as_mut() {
-            displayed.path = path.clone();
-            if displayed.image.id != edited_image.id {
-                old_displayed_image = Some(std::mem::replace(
-                    &mut displayed.image,
-                    edited_image.clone(),
-                ));
-            } else {
-                displayed.image = edited_image.clone();
-            }
-            old_displayed_preview = displayed.preview.take();
-            displayed.width = edited_width;
-            displayed.height = edited_height;
-            displayed.downsampled_from = downsampled_from;
-            displayed.file_size = file_size;
-            displayed.edited = true;
-        }
-        self.clear_tile_cache(cx);
-        self.drag = None;
-        self.cancel_zoom_animation();
-        self.close_all_popovers(cx);
-        self.cache_insert(
-            path.clone(),
-            edited_image.clone(),
-            None,
-            edited_width,
-            edited_height,
-            downsampled_from,
-            format_label,
-            file_size,
-            cx,
-        );
-        if let Some(old) = old_displayed_image {
-            cx.drop_image(old, None);
-        }
-        if let Some(old) = old_displayed_preview {
-            cx.drop_image(old, None);
-        }
-        self.request_display_preview(path, edited_image, cx);
-        self.ensure_visible_thumbs(cx);
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
+        // Keep the draft and undo stack intact until the export succeeds.
         self.open_save_dialog(window, cx);
     }
 
@@ -549,7 +492,7 @@ impl LumenApp {
         cx.notify();
     }
 
-    fn refocus_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
+    pub(super) fn refocus_editor(&mut self, window: &mut Window, cx: &mut Context<LumenApp>) {
         let input = self
             .editor
             .as_ref()
