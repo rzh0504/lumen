@@ -57,6 +57,7 @@ pub struct Settings {
     pub cache_budget_mb: u32,
     pub window_bounds: Option<StoredWindowBounds>,
     pub association_formats: Option<Vec<String>>,
+    pub auto_check_update: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +76,7 @@ impl Default for Settings {
             cache_budget_mb: 256,
             window_bounds: None,
             association_formats: None,
+            auto_check_update: true,
         }
     }
 }
@@ -262,6 +264,7 @@ mod tests {
         assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.preload_neighbors);
         assert!(loaded.zoom_osd);
+        assert!(loaded.auto_check_update);
         assert_eq!(loaded.interaction_quality, InteractionQuality::Auto);
         fs::remove_file(&path).unwrap();
     }
