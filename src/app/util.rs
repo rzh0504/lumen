@@ -8,10 +8,6 @@ pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub(super) fn displayed_matches_target(displayed: &Path, target: Option<&Path>) -> bool {
-    target.is_some_and(|target| paths_match(displayed, target))
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum DeleteSelection {
     DeletedSelected(Option<usize>),
@@ -192,18 +188,5 @@ mod tests {
             ),
             DeleteSelection::Preserve(None)
         ));
-    }
-
-    #[test]
-    fn displayed_image_must_match_current_target() {
-        assert!(displayed_matches_target(
-            Path::new("same.png"),
-            Some(Path::new("same.png"))
-        ));
-        assert!(!displayed_matches_target(
-            Path::new("old.png"),
-            Some(Path::new("new.png"))
-        ));
-        assert!(!displayed_matches_target(Path::new("old.png"), None));
     }
 }

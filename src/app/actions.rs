@@ -284,8 +284,9 @@ impl LumenApp {
         let Some(displayed) = self
             .displayed
             .as_ref()
-            .filter(|displayed| displayed_matches_target(&displayed.path, Some(&target)))
+            .filter(|displayed| paths_match(&displayed.path, &target))
         else {
+            self.set_info_notice("图片仍在加载，请稍后再复制".into(), cx);
             return;
         };
         let frame_count = displayed.image.frame_count().max(1);
@@ -298,7 +299,8 @@ impl LumenApp {
         let size = image.size(frame);
         let width = size.width.0.max(0) as u32;
         let height = size.height.0.max(0) as u32;
-        let task = cx.background_executor().spawn(async move {
+        let executor = cx.background_executor().clone();
+        let task = executor.spawn(async move {
             let bytes = image.as_bytes(frame).context("读取像素失败")?;
             let dib = fileops::clipboard_dib(width, height, bytes)?;
             let png = fileops::clipboard_png(width, height, bytes)?;
@@ -307,19 +309,30 @@ impl LumenApp {
         let copied_path = target;
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.displayed.as_ref().is_some_and(|displayed| {
-                    displayed_matches_target(&displayed.path, this.current_path())
-                        && paths_match(&displayed.path, &copied_path)
-                }) {
-                    return;
+            let still_current = this
+                .update(cx, |this, _| {
+                    this.current_path()
+                        .is_some_and(|current| paths_match(current, &copied_path))
+                        && this
+                            .displayed
+                            .as_ref()
+                            .is_some_and(|displayed| paths_match(&displayed.path, &copied_path))
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let result = match result {
+                Ok((dib, png)) => {
+                    executor
+                        .spawn(async move { crate::platform::copy_image_to_clipboard(&dib, &png) })
+                        .await
                 }
-                match result
-                    .and_then(|(dib, png)| crate::platform::copy_image_to_clipboard(&dib, &png))
-                {
-                    Ok(()) => this.set_info_notice("已复制图片".into(), cx),
-                    Err(err) => this.set_error_notice(format!("复制图片失败：{err:#}"), cx),
-                }
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.set_info_notice("已复制图片".into(), cx),
+                Err(err) => this.set_error_notice(format!("复制图片失败：{err:#}"), cx),
             });
         })
         .detach();
