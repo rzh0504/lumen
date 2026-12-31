@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{RenderImage, SvgRenderer};
+use gpui::{DevicePixels, ParsedSvg, RenderImage, Size, SvgRenderer, SvgSize};
 use lumen::core::decode::{self, DecodedFile, RasterImage};
 use lumen::core::{resample, thumbs};
 
@@ -41,6 +41,42 @@ fn loaded_from_raster(
     })
 }
 
+fn estimate_svg_size(svg_renderer: &SvgRenderer, parsed: &ParsedSvg) -> Result<(u32, u32)> {
+    for scale in [1.0_f32 / 128.0, 1.0 / 8.0] {
+        if let Ok(image) = svg_renderer.render_parsed(parsed, scale) {
+            let size = image.size(0);
+            let width = size.width.0.max(1) as u32;
+            let height = size.height.0.max(1) as u32;
+            if width.max(height) >= 8192 {
+                return Ok((width, height));
+            }
+            // GPUI's ScaleFactor rasterization multiplies the factor by 2.
+            let factor = scale * 2.0;
+            return Ok((
+                ((width as f32 + 0.5) / factor).round().max(1.0) as u32,
+                ((height as f32 + 0.5) / factor).round().max(1.0) as u32,
+            ));
+        }
+    }
+    Err(anyhow!("SVG 尺寸探测失败"))
+}
+
+fn render_svg_exact(
+    svg_renderer: &SvgRenderer,
+    parsed: &ParsedSvg,
+    target_width: u32,
+    target_height: u32,
+) -> Result<Arc<RenderImage>> {
+    let image = svg_renderer.render_parsed(
+        parsed,
+        SvgSize::Size(Size {
+            width: DevicePixels(target_width.max(1) as i32),
+            height: DevicePixels(target_height.max(1) as i32),
+        }),
+    )?;
+    Ok(image)
+}
+
 fn loaded_from_svg(
     bytes: &[u8],
     svg_renderer: &SvgRenderer,
@@ -48,19 +84,25 @@ fn loaded_from_svg(
     file_size: u64,
 ) -> Result<LoadedImage> {
     let parsed = svg_renderer.parse_svg(bytes)?;
-    let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
-    let image_size = image.size(0);
-    let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
-    let scale = if longest > 0 && longest < SVG_MIN_LONG_SIDE {
-        SVG_MIN_LONG_SIDE as f32 / longest as f32
-    } else if longest > SVG_MAX_LONG_SIDE {
-        SVG_MAX_LONG_SIDE as f32 / longest as f32
+    let (width, height) = estimate_svg_size(svg_renderer, &parsed)?;
+    let longest = width.max(height) as f32 * 2.0;
+    let target_longest = longest.clamp(SVG_MIN_LONG_SIDE as f32, SVG_MAX_LONG_SIDE as f32);
+    let (target_width, target_height) = if width >= height {
+        (
+            target_longest.round() as u32,
+            (target_longest * height as f32 / width as f32)
+                .round()
+                .max(1.0) as u32,
+        )
     } else {
-        1.0
+        (
+            (target_longest * width as f32 / height as f32)
+                .round()
+                .max(1.0) as u32,
+            target_longest.round() as u32,
+        )
     };
-    if (scale - 1.0).abs() > f32::EPSILON {
-        image = svg_renderer.render_parsed(&parsed, scale)?;
-    }
+    let image = render_svg_exact(svg_renderer, &parsed, target_width, target_height)?;
     let image_size = image.size(0);
     Ok(LoadedImage {
         image,
@@ -272,13 +314,13 @@ pub(super) fn load_thumbnail(
         DecodedFile::Raster(raster) => raster,
         DecodedFile::Svg(bytes) => {
             let parsed = svg_renderer.parse_svg(&bytes)?;
-            let mut image = svg_renderer.render_parsed(&parsed, 1.0)?;
-            let image_size = image.size(0);
-            let longest = (image_size.width.0.max(0) as u32).max(image_size.height.0.max(0) as u32);
-            if longest > 0 && longest < thumbs::THUMB_MAX_WIDTH {
-                let scale = (thumbs::THUMB_MAX_WIDTH as f32 / longest as f32).min(8.0);
-                image = svg_renderer.render_parsed(&parsed, scale)?;
-            }
+            let (width, height) = estimate_svg_size(&svg_renderer, &parsed)?;
+            let scale = (thumbs::THUMB_MAX_WIDTH as f32 / width as f32)
+                .min(thumbs::THUMB_MAX_HEIGHT as f32 / height as f32)
+                .min(16.0);
+            let target_width = (width as f32 * scale).round().max(1.0) as u32;
+            let target_height = (height as f32 * scale).round().max(1.0) as u32;
+            let image = render_svg_exact(&svg_renderer, &parsed, target_width, target_height)?;
             let image_size = image.size(0);
             let width = image_size.width.0.max(0) as u32;
             let height = image_size.height.0.max(0) as u32;
