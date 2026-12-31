@@ -1428,6 +1428,9 @@ impl Render for LumenApp {
         if self.save_dialog.is_some() {
             root = root.child(save_dialog::render(self, cx));
         }
+        if self.update_dialog.is_some() {
+            root = root.child(update::render(self, cx));
+        }
         if self.editor.as_ref().is_some_and(|editor| editor.dragging()) {
             root = root.child(editor::render_drag_layer(cx));
         }

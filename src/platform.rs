@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui::{Bounds, Pixels, Window};
 
 #[cfg(windows)]
@@ -574,4 +574,269 @@ pub fn close_window(window: &mut Window) {
         }
     }
     window.remove_window();
+}
+
+#[derive(Debug)]
+pub struct HttpStatusError(pub u32);
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP 请求失败（状态码 {}）", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+#[cfg(windows)]
+struct WinInetHandle(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for WinInetHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Networking::WinInet::InternetCloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wininet_session() -> anyhow::Result<WinInetHandle> {
+    use windows::Win32::Networking::WinInet::{
+        INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
+        INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT, InternetOpenW,
+        InternetSetOptionW,
+    };
+    use windows::core::PCWSTR;
+
+    let agent: Vec<u16> = format!("lumen/{}", env!("CARGO_PKG_VERSION"))
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe {
+        InternetOpenW(
+            PCWSTR(agent.as_ptr()),
+            INTERNET_OPEN_TYPE_PRECONFIG.0,
+            PCWSTR(std::ptr::null()),
+            PCWSTR(std::ptr::null()),
+            0,
+        )
+    };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error()).context("初始化网络会话失败");
+    }
+    let session = WinInetHandle(handle);
+    for (option, ms) in [
+        (INTERNET_OPTION_CONNECT_TIMEOUT, 10_000_u32),
+        (INTERNET_OPTION_SEND_TIMEOUT, 15_000_u32),
+        (INTERNET_OPTION_RECEIVE_TIMEOUT, 30_000_u32),
+    ] {
+        let value = ms;
+        unsafe {
+            let _ = InternetSetOptionW(
+                Some(session.0 as *const core::ffi::c_void),
+                option,
+                Some(&value as *const u32 as *const core::ffi::c_void),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    Ok(session)
+}
+
+#[cfg(windows)]
+fn wininet_open_url(
+    session: &WinInetHandle,
+    url: &str,
+    extra_headers: &str,
+    extra_flags: u32,
+) -> anyhow::Result<WinInetHandle> {
+    use windows::Win32::Networking::WinInet::{
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_COOKIES, INTERNET_FLAG_NO_UI,
+        INTERNET_FLAG_RELOAD, InternetOpenUrlW,
+    };
+    use windows::core::PCWSTR;
+
+    let url_wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let header_wide: Vec<u16> = extra_headers.encode_utf16().collect();
+    let headers = if header_wide.is_empty() {
+        None
+    } else {
+        Some(header_wide.as_slice())
+    };
+    let flags = INTERNET_FLAG_RELOAD
+        | INTERNET_FLAG_NO_CACHE_WRITE
+        | INTERNET_FLAG_NO_COOKIES
+        | INTERNET_FLAG_NO_UI
+        | extra_flags;
+    let handle =
+        unsafe { InternetOpenUrlW(session.0, PCWSTR(url_wide.as_ptr()), headers, flags, None) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error()).context("连接服务器失败");
+    }
+    Ok(WinInetHandle(handle))
+}
+
+#[cfg(windows)]
+fn wininet_status(request: &WinInetHandle) -> anyhow::Result<u32> {
+    use windows::Win32::Networking::WinInet::{
+        HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE, HttpQueryInfoW,
+    };
+
+    let mut status = 0_u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        HttpQueryInfoW(
+            request.0,
+            HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+            Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+            &mut len,
+            None,
+        )
+    }
+    .context("读取响应状态码失败")?;
+    Ok(status)
+}
+
+#[cfg(windows)]
+fn wininet_header_string(
+    request: &WinInetHandle,
+    info_level: u32,
+) -> anyhow::Result<Option<String>> {
+    use windows::Win32::Networking::WinInet::HttpQueryInfoW;
+
+    let mut buf = vec![0_u16; 4096];
+    let mut len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        HttpQueryInfoW(
+            request.0,
+            info_level,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut len,
+            None,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return Ok(None);
+    }
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    Ok(Some(String::from_utf16_lossy(&buf[..end])))
+}
+
+#[cfg(windows)]
+pub fn fetch_latest_release_location(
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<String> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Networking::WinInet::{
+        HTTP_QUERY_LOCATION, INTERNET_FLAG_NO_AUTO_REDIRECT,
+    };
+
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let session = wininet_session()?;
+    if cancelled() {
+        anyhow::bail!("已取消检查");
+    }
+    let request = wininet_open_url(
+        &session,
+        lumen::core::update::LATEST_PAGE_URL,
+        "Accept: text/html\r\n",
+        INTERNET_FLAG_NO_AUTO_REDIRECT,
+    )?;
+    let status = wininet_status(&request)?;
+    if !(300..400).contains(&status) {
+        return Err(HttpStatusError(status).into());
+    }
+    let location = wininet_header_string(&request, HTTP_QUERY_LOCATION)?;
+    match location {
+        Some(url) if !url.trim().is_empty() => Ok(url.trim().to_string()),
+        _ => anyhow::bail!("响应缺少最新版本地址"),
+    }
+}
+
+#[cfg(windows)]
+pub fn download_bytes(
+    url: &str,
+    max_bytes: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> anyhow::Result<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Networking::WinInet::{
+        HTTP_QUERY_CONTENT_LENGTH, HTTP_QUERY_FLAG_NUMBER, HttpQueryInfoW, InternetReadFile,
+    };
+
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let session = wininet_session()?;
+    if cancelled() {
+        anyhow::bail!("下载已取消");
+    }
+    let request = wininet_open_url(&session, url, "Accept: */*\r\n", 0)?;
+    let status = wininet_status(&request)?;
+    if status != 200 {
+        return Err(HttpStatusError(status).into());
+    }
+
+    let mut content_length = 0_u32;
+    let mut length_size = std::mem::size_of::<u32>() as u32;
+    let total_bytes = if unsafe {
+        HttpQueryInfoW(
+            request.0,
+            HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER,
+            Some(&mut content_length as *mut u32 as *mut core::ffi::c_void),
+            &mut length_size,
+            None,
+        )
+    }
+    .is_ok()
+        && content_length > 0
+    {
+        Some(content_length as u64)
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        if cancelled() {
+            anyhow::bail!("下载已取消");
+        }
+        let mut read = 0_u32;
+        unsafe {
+            InternetReadFile(
+                request.0,
+                chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                chunk.len() as u32,
+                &mut read,
+            )
+        }
+        .context("读取网络数据失败")?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read as usize]);
+        if out.len() as u64 > max_bytes {
+            anyhow::bail!("下载内容超出大小限制");
+        }
+        on_progress(out.len() as u64, total_bytes);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn fetch_latest_release_location(
+    _cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<String> {
+    anyhow::bail!("应用内更新仅支持 Windows")
+}
+
+#[cfg(not(windows))]
+pub fn download_bytes(
+    _url: &str,
+    _max_bytes: u64,
+    _cancel: Option<&std::sync::atomic::AtomicBool>,
+    _on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("应用内更新仅支持 Windows")
 }

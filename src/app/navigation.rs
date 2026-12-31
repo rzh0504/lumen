@@ -94,6 +94,8 @@ impl LumenApp {
             self.cancel_rename_dialog(window, cx);
         } else if self.save_dialog.is_some() {
             self.cancel_save_dialog(window, cx);
+        } else if self.update_dialog.is_some() {
+            self.close_update_dialog(cx);
         } else if self.is_zoom_menu_open() {
             self.close_zoom_menu(window, cx);
         } else if self.popover.take().is_some() {

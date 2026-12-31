@@ -12,6 +12,7 @@ mod settings_page;
 mod sticker;
 mod text_input;
 mod thumbnails;
+mod update;
 mod util;
 mod viewport;
 mod widgets;
@@ -269,6 +270,12 @@ pub struct LumenApp {
     thumb_in_flight: Vec<(u64, PathBuf)>,
     thumbs_generation: u64,
     thumb_cache_dir: PathBuf,
+    update_dialog: Option<update::UpdateDialog>,
+    update_checking: bool,
+    update_generation: u64,
+    latest_release: Option<lumen::core::update::ReleaseInfo>,
+    downloaded_update: Option<PathBuf>,
+    update_status: Option<String>,
 }
 
 impl LumenApp {
@@ -364,6 +371,12 @@ impl LumenApp {
             thumb_in_flight: Vec::new(),
             thumbs_generation: 0,
             thumb_cache_dir: thumbs::default_cache_dir(),
+            update_dialog: None,
+            update_checking: false,
+            update_generation: 0,
+            latest_release: None,
+            downloaded_update: None,
+            update_status: None,
         };
         if let Some(server) = server {
             app.listen_for_instances(server, window, cx);
@@ -389,6 +402,7 @@ impl LumenApp {
         if let Some(path) = initial {
             app.open_path(path, cx);
         }
+        app.schedule_startup_update_check(cx);
         app
     }
 

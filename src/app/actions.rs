@@ -70,7 +70,10 @@ impl LumenApp {
     }
 
     pub(super) fn modal_open(&self) -> bool {
-        self.rename_dialog.is_some() || self.save_dialog.is_some() || self.editor.is_some()
+        self.rename_dialog.is_some()
+            || self.save_dialog.is_some()
+            || self.update_dialog.is_some()
+            || self.editor.is_some()
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {

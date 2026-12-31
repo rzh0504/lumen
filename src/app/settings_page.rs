@@ -23,7 +23,7 @@ pub(super) fn render(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         SettingsSection::Browsing => browsing_section(app, cx),
         SettingsSection::Performance => performance_section(app, cx),
         SettingsSection::Associations => associations_section(app, cx),
-        SettingsSection::About => about_section(),
+        SettingsSection::About => about_section(app, cx),
     };
     div()
         .size_full()
@@ -644,7 +644,21 @@ fn associations_section(app: &mut LumenApp, cx: &mut Context<LumenApp>) -> Div {
         .child(group(vec![row("Lumen 可执行文件", exe_path, div())]))
 }
 
-fn about_section() -> Div {
+fn about_section(app: &LumenApp, cx: &mut Context<LumenApp>) -> Div {
+    let update_description = if app.update_checking {
+        "正在检查更新…".to_string()
+    } else {
+        app.update_status
+            .clone()
+            .unwrap_or_else(|| format!("当前版本 {}", env!("CARGO_PKG_VERSION")))
+    };
+    let update_button_label = if app.update_checking {
+        "检查中…"
+    } else if app.latest_release.is_some() {
+        "查看更新"
+    } else {
+        "检查更新"
+    };
     let shortcuts: [(&str, &str); 18] = [
         ("打开文件", "Ctrl+O"),
         ("打开文件夹", "Ctrl+Shift+O"),
@@ -681,6 +695,33 @@ fn about_section() -> Div {
                 .text_color(rgb(palette().text_muted))
                 .child("基于 GPUI 0.3.0"),
         )]))
+        .child(section_label("更新"))
+        .child(group(vec![
+            row(
+                "检查更新",
+                update_description,
+                button(
+                    "settings-check-update",
+                    update_button_label,
+                    None,
+                    ButtonKind::Secondary,
+                    click(cx, |this, cx| this.check_updates_manually(cx)),
+                ),
+            ),
+            row(
+                "启动时自动检查更新",
+                "后台检查 GitHub Releases，发现新版本时提示",
+                toggle(
+                    "settings-auto-check-update",
+                    app.settings.auto_check_update,
+                    click(cx, |this, cx| {
+                        this.mutate_settings(cx, |settings| {
+                            settings.auto_check_update = !settings.auto_check_update;
+                        });
+                    }),
+                ),
+            ),
+        ]))
         .child(section_label("快捷键"))
         .child(group(
             shortcuts
