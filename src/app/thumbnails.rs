@@ -119,7 +119,7 @@ impl LumenApp {
     pub(super) fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
         let range = self.filmstrip_range();
         self.thumb_queue.clear();
-        if range.is_empty() {
+        if self.entries.len() < 2 {
             return;
         }
         let padding = range.len().min(16);

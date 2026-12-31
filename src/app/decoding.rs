@@ -236,16 +236,20 @@ impl LumenApp {
                 if is_target {
                     let message = format!("无法打开 {}：{err:#}", display_name(&path));
                     if let Some(displayed) = &self.displayed {
-                        let displayed_path = displayed.path.clone();
-                        if let Some(pos) = self.entries.iter().position(|p| p == &displayed_path) {
+                        if let Some(pos) = self.entries.iter().position(|p| p == &displayed.path) {
                             self.index = pos;
+                        } else {
+                            let previous = displayed.path.clone();
+                            self.entries = vec![previous.clone()];
+                            self.index = 0;
+                            self.dir = None;
+                            self.reset_thumbs(cx);
+                            if let Some(dir) = previous.parent() {
+                                self.scan_neighbors(dir.to_owned(), previous, cx);
+                            }
                         }
-                        self.target = Some(displayed_path);
-                    } else {
-                        self.target = None;
-                        self.leave_borderless_if_empty(cx);
                     }
-                    self.set_error_notice(message, cx);
+                    self.restore_target_after_failure(message, cx);
                 }
             }
         }
@@ -552,12 +556,14 @@ impl LumenApp {
         if !self.settings.preload_neighbors || self.preload_in_flight.is_some() {
             return;
         }
-        let Some(current) = self.displayed.as_ref().map(|d| d.path.clone()) else {
+        let index = self.index;
+        if self
+            .displayed
+            .as_ref()
+            .is_none_or(|image| self.entries.get(index) != Some(&image.path))
+        {
             return;
-        };
-        let Some(index) = self.entries.iter().position(|entry| entry == &current) else {
-            return;
-        };
+        }
         let mut candidates = Vec::with_capacity(2);
         if self.nav_direction >= 0 {
             if index + 1 < self.entries.len() {

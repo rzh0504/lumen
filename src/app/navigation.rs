@@ -264,57 +264,64 @@ impl LumenApp {
             return;
         };
         self.settings_open = false;
+        self.open_generation += 1;
         if self
             .dir
             .as_deref()
             .is_some_and(|current| paths_match(current, &dir))
-            && let Some(index) = self
-                .entries
-                .iter()
-                .position(|entry| paths_match(entry, &path))
+            && let Some(index) = image_index(&self.entries, &path)
         {
             self.show_index(index, cx);
             return;
         }
 
-        self.open_generation += 1;
+        // Start the high-priority decode without waiting for directory enumeration.
+        self.dir = None;
+        self.entries = vec![path.clone()];
+        self.index = 0;
+        self.reset_thumbs(cx);
+        self.show_index(0, cx);
+        self.scan_neighbors(dir, path, cx);
+    }
+
+    pub(super) fn scan_neighbors(&mut self, dir: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
         let generation = self.open_generation;
-        self.target = Some(path.clone());
-        self.notice = None;
-        self.sync_animation(cx);
-        let scan_dir = dir.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { scan::list_images_in_dir(&scan_dir) });
+            .spawn_with_priority(Priority::Low, async move {
+                let result = scan::list_images_in_dir(&dir).map(|mut entries| {
+                    let index = image_index(&entries, &path)?;
+                    // Keep the spelling used by the decoder and cache on Windows.
+                    entries[index] = path.clone();
+                    Some((entries, index))
+                });
+                (dir, path, result)
+            });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (dir, path, result) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.open_generation != generation {
+                if this.open_generation != generation
+                    || this.entries.get(this.index) != Some(&path)
+                {
                     return;
                 }
                 match result {
-                    Ok(entries) => {
-                        let found = entries.iter().position(|entry| paths_match(entry, &path));
-                        this.entries = entries;
+                    Ok(Some((entries, index))) => {
                         this.dir = Some(dir);
-                        this.reset_thumbs(cx);
-                        if let Some(index) = found {
-                            this.show_index(index, cx);
-                        } else {
-                            this.restore_target_after_failure(
-                                format!("当前文件夹没有找到 {name}"),
-                                cx,
-                            );
-                        }
+                        this.entries = entries;
+                        this.index = index;
+                        this.ensure_visible_thumbs(cx);
+                        this.preload_neighbors(cx);
+                        cx.notify();
                     }
+                    Ok(None) => {}
                     Err(err) => {
-                        this.restore_target_after_failure(format!("读取文件夹失败：{err:#}"), cx);
+                        this.set_error_notice(format!("读取文件夹失败：{err:#}"), cx);
                     }
                 }
             });
         })
         .detach();
-        cx.notify();
     }
 
     pub(super) fn open_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -451,5 +458,30 @@ impl LumenApp {
         if !self.settings_open && !self.modal_open() && !self.entries.is_empty() {
             self.show_index(self.entries.len() - 1, cx);
         }
+    }
+}
+
+fn image_index(entries: &[PathBuf], path: &Path) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| entry == path)
+        .or_else(|| entries.iter().position(|entry| paths_match(entry, path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_scan_locates_the_requested_image_after_natural_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["10.jpg", "2.jpg", "1.jpg", "info.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let entries = scan::list_images_in_dir(dir.path()).unwrap();
+        assert_eq!(image_index(&entries, &dir.path().join("2.jpg")), Some(1));
+        assert_eq!(image_index(&entries, &dir.path().join("gone.jpg")), None);
+        #[cfg(windows)]
+        assert_eq!(image_index(&entries, &dir.path().join("10.JPG")), Some(2));
     }
 }
