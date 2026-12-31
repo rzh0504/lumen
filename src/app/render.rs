@@ -198,7 +198,9 @@ impl LumenApp {
 
     fn render_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let total = viewport_size(window);
-        self.last_viewport_width = total.width;
+        if !self.borderless {
+            self.update_filmstrip_width(total.width, cx);
+        }
         let pixel_scale = window.scale_factor();
 
         if !self.borderless && self.editor.is_some() && self.displayed.is_some() {

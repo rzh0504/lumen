@@ -278,6 +278,9 @@ impl LumenApp {
             && y >= origin.y + viewer.height - FILMSTRIP_HOT_ZONE;
         if show != self.filmstrip_hovered {
             self.filmstrip_hovered = show;
+            if !show && self.filmstrip_start.take().is_some() {
+                self.ensure_visible_thumbs(cx);
+            }
             changed = true;
         }
         if changed {

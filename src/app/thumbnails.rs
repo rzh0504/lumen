@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Corners, Priority, RenderImage, Stateful, canvas, div,
-    point, prelude::*, px, rgb, size,
+    AnyElement, Bounds, ClickEvent, Context, Corners, Priority, RenderImage, ScrollEvent, Stateful,
+    Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use lumen::core::settings::FilmstripMode;
 use lumen::core::thumbs;
@@ -69,6 +69,7 @@ impl LumenApp {
     }
 
     pub(super) fn reset_thumbs(&mut self, cx: &mut Context<Self>) {
+        self.filmstrip_start = None;
         self.thumbs_generation += 1;
         let preview_id = self.preview.as_ref().map(|preview| preview.image.id);
         let preview_in_thumbs =
@@ -116,28 +117,47 @@ impl LumenApp {
             .is_some_and(|slice| slice.iter().any(|entry| entry == path))
     }
 
-    fn filmstrip_count(&self) -> usize {
-        let usable = (self.last_viewport_width.max(480.0) - 24.0 + THUMB_GAP).max(0.0);
-        let mut items = (usable / (THUMB_OUTER_WIDTH + THUMB_GAP)).floor() as usize;
-        items = items.clamp(3, 25);
-        if items.is_multiple_of(2) {
-            items -= 1;
+    pub(super) fn update_filmstrip_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.last_viewport_width == width {
+            return;
         }
-        items.max(3)
+        let previous = self.filmstrip_range();
+        self.last_viewport_width = width;
+        if previous != self.filmstrip_range() {
+            self.ensure_visible_thumbs(cx);
+        }
     }
 
-    pub(super) fn filmstrip_range(&self) -> Range<usize> {
-        let len = self.entries.len();
-        if len == 0 {
-            return 0..0;
+    fn filmstrip_range(&self) -> Range<usize> {
+        visible_range(
+            self.last_viewport_width,
+            self.entries.len(),
+            self.index,
+            self.filmstrip_start,
+        )
+    }
+
+    fn scroll_filmstrip(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let range = self.filmstrip_range();
+        let limit = self.entries.len() - range.len();
+        if limit == 0 || self.modal_open() {
+            return;
         }
-        let count = self.filmstrip_count();
-        let start = if len <= count {
-            0
-        } else {
-            self.index.saturating_sub(count / 2).min(len - count)
-        };
-        start..(start + count).min(len)
+        let stride = THUMB_OUTER_WIDTH + THUMB_GAP;
+        let delta = event.delta.pixel_delta(px(stride));
+        let x = f32::from(delta.x);
+        let y = f32::from(delta.y);
+        let movement = if x.abs() > y.abs() { x } else { y };
+        let start = self
+            .filmstrip_start
+            .unwrap_or(range.start as f32)
+            .min(limit as f32);
+        self.filmstrip_start = Some((start - movement / stride).clamp(0., limit as f32));
+        if range != self.filmstrip_range() {
+            self.ensure_visible_thumbs(cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
@@ -166,7 +186,11 @@ impl LumenApp {
         }
         self.thumb_failed.retain(|path| keep.contains(path));
 
-        let center = self.index;
+        let center = if range.contains(&self.index) {
+            self.index
+        } else {
+            range.start + range.len() / 2
+        };
         let mut order: Vec<usize> = range.collect();
         order.sort_by_key(|&i| (i as isize - center as isize).unsigned_abs());
         for i in order {
@@ -271,6 +295,15 @@ impl LumenApp {
             .map(|i| {
                 let path = &self.entries[i];
                 let is_current = i == self.index;
+                let name = super::display_name(path);
+                let label = if let Some(entry) = self.cache.get(path) {
+                    let (w, h) = entry
+                        .downsampled_from
+                        .unwrap_or((entry.width, entry.height));
+                    format!("{name}  ·  {w} × {h}")
+                } else {
+                    name
+                };
                 let content = match self.thumbs.get(path) {
                     Some(image) => thumbnail_element(image.clone()),
                     None => div()
@@ -295,7 +328,7 @@ impl LumenApp {
                     .when(!is_current, |el| {
                         el.opacity(0.72).hover(|style| style.opacity(1.0))
                     })
-                    .tooltip(super::hint(super::display_name(path)))
+                    .tooltip(super::hint(label))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.show_index(i, cx);
                     }))
@@ -325,8 +358,24 @@ impl LumenApp {
             .items_center()
             .justify_center()
             .gap(px(THUMB_GAP))
+            .on_scroll(cx.listener(Self::scroll_filmstrip))
             .children(items)
     }
+}
+
+fn visible_range(width: f32, len: usize, selected: usize, start: Option<f32>) -> Range<usize> {
+    let usable = (width - 24. + THUMB_GAP).max(0.);
+    let slots = (usable / (THUMB_OUTER_WIDTH + THUMB_GAP)).floor() as usize;
+    let mut count = slots.clamp(1, 25);
+    if count.is_multiple_of(2) && len > count {
+        count -= 1;
+    }
+    let first = start.map_or_else(
+        || selected.saturating_sub(count / 2),
+        |value| value.round() as usize,
+    );
+    let first = first.min(len.saturating_sub(count));
+    first..(first + count).min(len)
 }
 
 fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
@@ -361,4 +410,29 @@ fn thumbnail_element(image: Arc<RenderImage>) -> AnyElement {
     .w(px(THUMB_WIDTH))
     .h(px(THUMB_HEIGHT))
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_thumbnails_is_independent_of_selection_and_clamped() {
+        assert_eq!(visible_range(400., 20, 8, None), 6..11);
+        assert_eq!(visible_range(400., 20, 8, Some(12.)), 12..17);
+        assert_eq!(visible_range(400., 20, 8, Some(18.)), 15..20);
+        assert_eq!(visible_range(400., 2, 0, Some(12.)), 0..2);
+        assert_eq!(visible_range(400., 0, 0, None), 0..0);
+    }
+
+    #[test]
+    fn narrow_windows_keep_the_current_thumbnail_visible() {
+        for width in 100..=1920 {
+            let range = visible_range(width as f32, 100, 74, None);
+            assert!(range.contains(&74));
+            assert!(
+                range.len() as f32 * (THUMB_OUTER_WIDTH + THUMB_GAP) - THUMB_GAP <= width as f32
+            );
+        }
+    }
 }

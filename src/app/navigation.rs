@@ -193,6 +193,11 @@ impl LumenApp {
         if let Err(err) = self.settings.save() {
             self.set_error_notice(format!("保存设置失败：{err:#}"), cx);
         }
+        if old.filmstrip != self.settings.filmstrip {
+            self.filmstrip_hovered = false;
+            self.filmstrip_start = None;
+            self.ensure_visible_thumbs(cx);
+        }
         if old.cache_budget_mb != self.settings.cache_budget_mb {
             self.evict_cache(cx);
             self.preload_skipped.clear();
@@ -412,6 +417,7 @@ impl LumenApp {
         if index != self.index {
             self.nav_direction = if index > self.index { 1 } else { -1 };
         }
+        self.filmstrip_start = None;
         let path = self.entries[index].clone();
         self.index = index;
         self.target = Some(path.clone());
