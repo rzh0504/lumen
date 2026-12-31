@@ -127,7 +127,7 @@ const SLIDER_HEIGHT: f32 = 24.0;
 const SLIDER_MIN_SCALE: f32 = 0.1;
 const SLIDER_MAX_SCALE: f32 = 4.0;
 const CONTEXT_MENU_WIDTH: f32 = 236.0;
-const CONTEXT_MENU_HEIGHT: f32 = 296.0;
+const CONTEXT_MENU_HEIGHT: f32 = menu_height(9, 2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {

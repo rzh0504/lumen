@@ -588,7 +588,7 @@ impl LumenApp {
             })
     }
 
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let backdrop = div()
             .id("lumen-menu-backdrop")
             .absolute()
@@ -604,25 +604,14 @@ impl LumenApp {
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, _window, cx| this.close_menu(cx)),
             );
-        let menu = div()
-            .id("lumen-menu")
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT + 4.))
+        let top = TITLEBAR_HEIGHT + 4.;
+        let menu = menu_panel("lumen-menu", 236., viewport_size(window).height - top - 4.)
+            .top(px(top))
             .left(px(8.))
-            .w(px(228.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .bg(rgb(palette().surface_elevated))
-            .border_1()
-            .border_color(rgb(palette().border_strong))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .occlude()
             .child(menu_item(
                 "menu-open-file",
                 ICON_FILE,
-                "打开文件",
+                "打开图片",
                 "Ctrl+O",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.close_menu(cx);
@@ -650,11 +639,10 @@ impl LumenApp {
                     this.open_settings(window, cx);
                 }),
             ))
-            .child(horizontal_divider())
             .child(menu_item(
                 "menu-quit",
                 ICON_CLOSE,
-                "退出",
+                "退出 Lumen",
                 "",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.close_menu(cx);
@@ -706,63 +694,24 @@ impl LumenApp {
         let x = f32::from(position.x).clamp(4.0, max_x);
         let y = f32::from(position.y).clamp(4.0, max_y);
         let submenu_open = self.context_edit_submenu_open();
-        let edit_item = div()
-            .id("ctx-edit")
-            .h(px(30.))
-            .mx(px(4.))
-            .px(px(8.))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .cursor_pointer()
-            .occlude()
-            .text_size(px(13.))
-            .text_color(rgb(palette().text))
-            .when(submenu_open, |element| {
-                element.bg(rgb(palette().surface_active))
-            })
-            .hover(|style| style.bg(rgb(palette().surface_hover)))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _window, cx| {
+        let edit_item = menu_item(
+            "ctx-edit",
+            ICON_CROP,
+            "编辑",
+            "Ctrl+E",
+            cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.set_context_edit_submenu(true, cx);
-            }))
-            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.set_context_edit_submenu(true, cx);
-            }))
-            .child(
-                svg()
-                    .path(ICON_CROP)
-                    .size(px(14.))
-                    .text_color(rgb(palette().text_muted)),
-            )
-            .child(div().flex_1().child("编辑"))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().text_muted))
-                    .child("Ctrl+E"),
-            )
-            .child(
-                svg()
-                    .path(ICON_CHEVRON_RIGHT)
-                    .size(px(12.))
-                    .text_color(rgb(palette().text_muted)),
-            );
-        let menu = div()
-            .id("lumen-context-menu")
-            .absolute()
+            }),
+        )
+        .when(submenu_open, |row| row.bg(rgb(palette().surface_active)))
+        .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _window, cx| {
+            this.set_context_edit_submenu(true, cx);
+        }))
+        .child(svg().path(ICON_CHEVRON_RIGHT).size(px(13.)).text_color(rgb(palette().text_secondary)));
+        let available_height = f32::from(viewport.height) - 8.;
+        let menu = menu_panel("lumen-context-menu", CONTEXT_MENU_WIDTH, available_height)
             .left(px(x))
             .top(px(y))
-            .w(px(CONTEXT_MENU_WIDTH))
-            .py(px(4.))
-            .rounded(px(6.))
-            .bg(rgb(palette().surface_elevated))
-            .border_1()
-            .border_color(rgb(palette().border_strong))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .occlude()
             .child(
                 menu_item(
                     "ctx-copy-image",
@@ -868,6 +817,7 @@ impl LumenApp {
                         this.delete_current_image(window, cx);
                     }),
                 )
+                .text_color(rgb(palette().danger))
                 .on_mouse_move(cx.listener(Self::collapse_edit_submenu)),
             );
         overlay = overlay.child(menu);
@@ -875,17 +825,22 @@ impl LumenApp {
             let sub_width = editor::TOOL_SUBMENU_WIDTH;
             let sub_height = editor::TOOL_SUBMENU_HEIGHT;
             let right_edge = x + CONTEXT_MENU_WIDTH - 2.0;
-            let sub_x = if right_edge + sub_width <= f32::from(viewport.width) - 4.0 {
-                right_edge
+            let max_left = (f32::from(viewport.width) - sub_width - 4.).max(4.);
+            let sub_x = if right_edge <= max_left || x < f32::from(viewport.width) - right_edge {
+                right_edge.min(max_left)
             } else {
-                (x - sub_width + 2.0).max(4.0)
+                (x - sub_width + 2.).max(4.)
             };
-            let row_top = y + 4.0 + 3.0 * 30.0;
-            let sub_y = (row_top - 4.0).clamp(
+            let sub_y = (y + 3. * MENU_ROW_HEIGHT).clamp(
                 4.0,
                 (f32::from(viewport.height) - sub_height - 4.0).max(4.0),
             );
-            overlay = overlay.child(editor::render_tool_submenu(sub_x, sub_y, cx));
+            overlay = overlay.child(editor::render_tool_submenu(
+                sub_x,
+                sub_y,
+                available_height,
+                cx,
+            ));
         }
         overlay.into_any_element()
     }
@@ -1180,10 +1135,10 @@ impl Render for LumenApp {
                     root = root.child(self.render_bottom_bar(window, cx));
                 }
                 if self.is_menu_open() && self.editor.is_none() {
-                    root = root.child(self.render_menu(cx));
+                    root = root.child(self.render_menu(window, cx));
                 }
                 if self.is_zoom_menu_open() && self.displayed.is_some() {
-                    root = root.child(self.render_zoom_menu(cx));
+                    root = root.child(self.render_zoom_menu(window, cx));
                 }
                 if self.context_menu_position().is_some() {
                     root = root.child(self.render_context_menu(window, cx));

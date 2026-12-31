@@ -330,7 +330,11 @@ impl LumenApp {
         .h(px(SLIDER_HEIGHT))
     }
 
-    pub(super) fn render_zoom_menu(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_zoom_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let items: [(&'static str, Option<f32>); 5] = [
             ("适应窗口", None),
             ("50%", Some(0.5)),
@@ -346,28 +350,18 @@ impl LumenApp {
                 0.0
             };
         let layout = BarLayout::new(self.last_viewport_width, self.editor.is_some());
-        let mut menu = div()
-            .id("zoom-menu")
-            .absolute()
+        let menu_height = viewport_size(window).height - bottom - 4.;
+        let mut menu = menu_panel("zoom-menu", 160., menu_height)
             .bottom(px(bottom))
-            .right(px(layout.menu_right()))
-            .w(px(160.))
-            .py(px(4.))
-            .flex()
-            .flex_col()
-            .rounded(px(6.))
-            .bg(rgb(palette().surface_elevated))
-            .border_1()
-            .border_color(rgb(palette().border_strong))
-            .shadow_lg()
-            .occlude();
+            .right(px(layout.menu_right()));
         if let Some(Popover::Zoom { input, input_error }) = self.popover.as_ref() {
             let input = input.clone();
             let invalid = *input_error;
             menu = menu
                 .child(
                     div()
-                        .mx(px(6.))
+                        .flex_none()
+                        .mx(px(10.))
                         .pt(px(4.))
                         .pb(px(2.))
                         .flex()
@@ -425,20 +419,14 @@ impl LumenApp {
                 .child(horizontal_divider());
         }
         for (index, (label, target)) in items.into_iter().enumerate() {
+            let selected = match (self.zoom, target) {
+                (ZoomMode::Fit, None) => true,
+                (ZoomMode::Fixed(scale), Some(value)) => (scale - value).abs() < 0.0001,
+                _ => false,
+            };
             menu = menu.child(
-                div()
-                    .id(("zoom-item", index))
-                    .h(px(30.))
-                    .mx(px(4.))
-                    .px(px(10.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .occlude()
-                    .text_size(px(12.5))
-                    .text_color(rgb(palette().text))
-                    .hover(|style| style.bg(rgb(palette().surface_hover)))
+                menu_row(("zoom-item", index))
+                    .justify_between()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.close_zoom_menu(window, cx);
                         match target {
@@ -446,7 +434,15 @@ impl LumenApp {
                             Some(scale) => this.animate_zoom_to(ZoomMode::Fixed(scale), window, cx),
                         }
                     }))
-                    .child(label),
+                    .child(label)
+                    .when(selected, |row| {
+                        row.child(
+                            svg()
+                                .path(ICON_CHECK)
+                                .size(px(14.))
+                                .text_color(rgb(palette().accent)),
+                        )
+                    }),
             );
         }
         menu

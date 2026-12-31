@@ -17,14 +17,14 @@ use lumen::core::view::{self, SizeF};
 use super::dialogs::dialog_button;
 use super::loader::raster_to_render_image;
 use super::text_input::TextInput;
+use super::widgets::{MENU_ROW_HEIGHT, horizontal_divider, menu_height, menu_panel, menu_row};
 use super::{LumenApp, TITLEBAR_HEIGHT};
 use crate::assets::*;
 use crate::theme::*;
 
 pub(super) const TOOL_SUBMENU_WIDTH: f32 = 196.0;
-pub(super) const TOOL_SUBMENU_HEIGHT: f32 = 227.0;
+pub(super) const TOOL_SUBMENU_HEIGHT: f32 = menu_height(EDIT_TOOLS.len(), 1);
 const EDIT_MENU_WIDTH: f32 = 272.0;
-const MENU_ROW_HEIGHT: f32 = 30.0;
 
 const EDIT_COLORS: [[u8; 3]; 6] = [
     [255, 59, 48],
@@ -912,14 +912,6 @@ impl LumenApp {
     }
 }
 
-fn menu_divider() -> Div {
-    div()
-        .h(px(1.))
-        .mx(px(8.))
-        .my(px(4.))
-        .bg(rgb(palette().border))
-}
-
 fn toolbar_divider() -> Div {
     div()
         .w(px(1.))
@@ -930,13 +922,11 @@ fn toolbar_divider() -> Div {
 }
 
 fn edit_menu_height(annotation: bool) -> f32 {
-    let tools = EDIT_TOOLS.len() as f32 * MENU_ROW_HEIGHT;
-    let style = if annotation {
-        9.0 + 2.0 * MENU_ROW_HEIGHT
+    if annotation {
+        menu_height(EDIT_TOOLS.len() + 5, 3)
     } else {
-        0.0
-    };
-    8.0 + tools + style + 9.0 + MENU_ROW_HEIGHT + MENU_ROW_HEIGHT + 9.0 + MENU_ROW_HEIGHT
+        menu_height(EDIT_TOOLS.len() + 3, 2)
+    }
 }
 
 fn color_hex(color: [u8; 3]) -> u32 {
@@ -994,26 +984,11 @@ fn tool_menu_row(
     selected: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let mut row = div()
-        .id(id)
-        .h(px(MENU_ROW_HEIGHT))
-        .mx(px(4.))
-        .px(px(8.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .text_size(px(13.))
-        .text_color(rgb(if selected {
-            palette().accent
-        } else {
-            palette().text
-        }))
-        .when(selected, |element| {
-            element.bg(rgb(palette().surface_active))
+    let mut row = menu_row(id)
+        .when(selected, |row| {
+            row.bg(rgb(palette().surface_active))
+                .text_color(rgb(palette().accent))
         })
-        .hover(|style| style.bg(rgb(palette().surface_hover)))
         .on_click(on_click)
         .child(div().flex_1().child(label));
     if selected {
@@ -1027,25 +1002,18 @@ fn tool_menu_row(
     row
 }
 
-pub(super) fn render_tool_submenu(x: f32, y: f32, cx: &mut Context<LumenApp>) -> Stateful<Div> {
-    let mut menu = div()
-        .id("lumen-edit-submenu")
-        .absolute()
+pub(super) fn render_tool_submenu(
+    x: f32,
+    y: f32,
+    available_height: f32,
+    cx: &mut Context<LumenApp>,
+) -> Stateful<Div> {
+    let mut menu = menu_panel("lumen-edit-submenu", TOOL_SUBMENU_WIDTH, available_height)
         .left(px(x))
-        .top(px(y))
-        .w(px(TOOL_SUBMENU_WIDTH))
-        .py(px(4.))
-        .rounded(px(6.))
-        .bg(rgb(palette().surface_elevated))
-        .border_1()
-        .border_color(rgb(palette().border_strong))
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .occlude();
+        .top(px(y));
     for (index, tool) in EDIT_TOOLS.into_iter().enumerate() {
         if index == 1 {
-            menu = menu.child(menu_divider());
+            menu = menu.child(horizontal_divider());
         }
         menu = menu.child(tool_menu_row(
             ("edit-submenu-tool", index),
@@ -1082,21 +1050,13 @@ pub(super) fn render_edit_menu(
     let x = f32::from(position.x).clamp(4.0, max_x);
     let y = f32::from(position.y).clamp(4.0, max_y);
 
-    let mut menu = div()
-        .id("lumen-edit-menu")
-        .absolute()
-        .left(px(x))
-        .top(px(y))
-        .w(px(EDIT_MENU_WIDTH))
-        .py(px(4.))
-        .rounded(px(6.))
-        .bg(rgb(palette().surface_elevated))
-        .border_1()
-        .border_color(rgb(palette().border_strong))
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .occlude();
+    let mut menu = menu_panel(
+        "lumen-edit-menu",
+        EDIT_MENU_WIDTH,
+        f32::from(viewport.height) - 8.,
+    )
+    .left(px(x))
+    .top(px(y));
     for (index, candidate) in EDIT_TOOLS.into_iter().enumerate() {
         menu = menu.child(tool_menu_row(
             ("edit-menu-tool", index),
@@ -1108,9 +1068,10 @@ pub(super) fn render_edit_menu(
         ));
     }
     if tool.is_annotation() {
-        menu = menu.child(menu_divider());
+        menu = menu.child(horizontal_divider());
         let mut color_row = div()
             .h(px(MENU_ROW_HEIGHT))
+            .flex_none()
             .mx(px(4.))
             .px(px(8.))
             .flex()
@@ -1156,6 +1117,7 @@ pub(super) fn render_edit_menu(
         };
         let mut stroke_row = div()
             .h(px(MENU_ROW_HEIGHT))
+            .flex_none()
             .mx(px(4.))
             .px(px(8.))
             .flex()
@@ -1190,9 +1152,10 @@ pub(super) fn render_edit_menu(
         }
         menu = menu.child(stroke_row);
     }
-    menu = menu.child(menu_divider()).child(
+    menu = menu.child(horizontal_divider()).child(
         div()
             .h(px(MENU_ROW_HEIGHT))
+            .flex_none()
             .mx(px(4.))
             .px(px(8.))
             .flex()
@@ -1241,6 +1204,7 @@ pub(super) fn render_edit_menu(
     );
     let mut history_row = div()
         .h(px(MENU_ROW_HEIGHT))
+        .flex_none()
         .mx(px(4.))
         .px(px(8.))
         .flex()
@@ -1275,9 +1239,10 @@ pub(super) fn render_edit_menu(
                 .child("已修改"),
         );
     }
-    menu = menu.child(history_row).child(menu_divider()).child(
+    menu = menu.child(history_row).child(horizontal_divider()).child(
         div()
             .h(px(MENU_ROW_HEIGHT))
+            .flex_none()
             .mx(px(4.))
             .px(px(8.))
             .flex()

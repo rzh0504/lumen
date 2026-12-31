@@ -239,12 +239,60 @@ pub(super) fn window_control_button(
         )
 }
 
+pub(super) const MENU_ROW_HEIGHT: f32 = 32.;
+const MENU_INSET: f32 = 5.;
+const DIVIDER_MARGIN: f32 = 4.;
+
+pub(super) const fn menu_height(rows: usize, dividers: usize) -> f32 {
+    2. * (MENU_INSET + 1.)
+        + rows as f32 * MENU_ROW_HEIGHT
+        + dividers as f32 * (2. * DIVIDER_MARGIN + 1.)
+}
+
+pub(super) fn menu_panel(id: &'static str, width: f32, available_height: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .w(px(width))
+        .max_h(px(available_height.max(0.)))
+        .overflow_y_scroll()
+        .py(px(MENU_INSET))
+        .rounded(px(9.))
+        .bg(rgb(palette().surface_elevated))
+        .border_1()
+        .border_color(rgb(palette().border_strong))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .occlude()
+}
+
 pub(super) fn horizontal_divider() -> Div {
     div()
+        .flex_none()
         .h(px(1.))
-        .mx(px(8.))
-        .my(px(4.))
-        .bg(rgb(palette().border))
+        .mx(px(12.))
+        .my(px(DIVIDER_MARGIN))
+        .bg(rgb(palette().border_strong))
+}
+
+pub(super) fn menu_row(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(MENU_ROW_HEIGHT))
+        .flex_none()
+        .mx(px(MENU_INSET))
+        .px(px(10.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .cursor_pointer()
+        .occlude()
+        .text_size(px(13.))
+        .text_color(rgb(palette().text))
+        .hover(|style| style.bg(rgb(palette().item_hover)))
+        .active(|style| style.bg(rgb(palette().surface_active)))
 }
 
 pub(super) fn menu_item(
@@ -254,34 +302,25 @@ pub(super) fn menu_item(
     shortcut: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(30.))
-        .mx(px(4.))
-        .px(px(8.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .cursor_pointer()
-        .occlude()
-        .text_size(px(13.))
-        .text_color(rgb(palette().text))
-        .hover(|style| style.bg(rgb(palette().surface_hover)))
+    menu_row(id)
         .on_click(on_click)
         .child(
             svg()
                 .path(icon)
-                .size(px(14.))
-                .text_color(rgb(palette().text_muted)),
+                .size(px(16.))
+                .flex_none()
+                .text_color(rgb(palette().text_secondary)),
         )
-        .child(div().flex_1().child(label))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette().text_muted))
-                .child(shortcut),
-        )
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+        .when(!shortcut.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().text_secondary))
+                    .child(shortcut),
+            )
+        })
 }
 
 pub(super) fn render_zoom_osd(text: &str, bottom: f32) -> AnyElement {
