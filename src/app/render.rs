@@ -37,7 +37,9 @@ impl LumenApp {
                     ICON_MORE,
                     cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_main_menu(cx)),
                 )
-                .when(self.is_menu_open(), |el| el.bg(rgb(palette().surface_active)))
+                .when(self.is_menu_open(), |el| {
+                    el.bg(rgb(palette().surface_active))
+                })
                 .tooltip(hint("打开文件、文件夹或设置")),
             );
             if width >= 400.
@@ -530,7 +532,11 @@ impl LumenApp {
 
     fn render_empty_view(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let light = self.settings.canvas == lumen::core::settings::CanvasColor::Light;
-        let text = if light { palette().surface } else { palette().text };
+        let text = if light {
+            palette().surface
+        } else {
+            palette().text
+        };
         let message = if let Some(path) = &self.target {
             format!("正在打开 {}", display_name(path))
         } else {
@@ -580,7 +586,9 @@ impl LumenApp {
                                 "empty-folder",
                                 "打开文件夹",
                                 false,
-                                cx.listener(|this, _: &ClickEvent, _window, cx| this.pick_folder(cx)),
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.pick_folder(cx)
+                                }),
                             )
                             .tooltip(hint("打开文件夹  Ctrl+Shift+O")),
                         ),
@@ -707,7 +715,12 @@ impl LumenApp {
         .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _window, cx| {
             this.set_context_edit_submenu(true, cx);
         }))
-        .child(svg().path(ICON_CHEVRON_RIGHT).size(px(13.)).text_color(rgb(palette().text_secondary)));
+        .child(
+            svg()
+                .path(ICON_CHEVRON_RIGHT)
+                .size(px(13.))
+                .text_color(rgb(palette().text_secondary)),
+        );
         let available_height = f32::from(viewport.height) - 8.;
         let menu = menu_panel("lumen-context-menu", CONTEXT_MENU_WIDTH, available_height)
             .left(px(x))
@@ -901,12 +914,11 @@ impl Render for LumenApp {
         }
 
         if self.settings_open {
-            root = root.child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(settings_page::render(self, viewport_size(window).width, cx)),
-            );
+            root = root.child(div().flex_1().min_h(px(0.)).child(settings_page::render(
+                self,
+                viewport_size(window).width,
+                cx,
+            )));
         } else {
             let viewer = self.render_viewer(window, cx);
             let mut viewer_area = div().flex_1().min_h(px(0.)).relative().child(viewer);

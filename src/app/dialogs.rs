@@ -211,7 +211,8 @@ impl LumenApp {
         }
         self.preload_skipped.remove(old);
         self.in_flight.remove(old);
-        if self.dir.is_none() && self.target.as_deref() == Some(new)
+        if self.dir.is_none()
+            && self.target.as_deref() == Some(new)
             && let Some(dir) = new.parent()
         {
             self.scan_neighbors(dir.to_owned(), new.to_owned(), cx);

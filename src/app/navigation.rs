@@ -305,8 +305,7 @@ impl LumenApp {
         cx.spawn(async move |this, cx| {
             let (dir, path, result) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.open_generation != generation
-                    || this.entries.get(this.index) != Some(&path)
+                if this.open_generation != generation || this.entries.get(this.index) != Some(&path)
                 {
                     return;
                 }
@@ -377,7 +376,11 @@ impl LumenApp {
     ) {
         if replaced {
             // The destination may still be cached from a previously viewed folder.
-            let cached = self.cache.keys().find(|key| paths_match(key, path)).cloned();
+            let cached = self
+                .cache
+                .keys()
+                .find(|key| paths_match(key, path))
+                .cloned();
             if let Some(key) = cached
                 && let Some(entry) = self.cache.remove(&key)
             {
@@ -507,9 +510,8 @@ impl LumenApp {
 
 fn insert_saved_file(entries: &mut Vec<PathBuf>, selected: usize, path: PathBuf) -> usize {
     let name = display_name(&path);
-    let pos = entries.partition_point(|other| {
-        scan::natural_cmp(&display_name(other), &name).is_lt()
-    });
+    let pos =
+        entries.partition_point(|other| scan::natural_cmp(&display_name(other), &name).is_lt());
     entries.insert(pos, path);
     selected + usize::from(pos <= selected)
 }
